@@ -1,0 +1,3 @@
+name: account-switch
+version: 1.0.0
+description: Select the preferred connected OAuth account for each provider from Hermes Desktop.

@@ -1,0 +1,2266 @@
+diff --git a/agent/agent_runtime_helpers.py b/agent/agent_runtime_helpers.py
+index 949e74fe8e..355886fafe 100644
+--- a/agent/agent_runtime_helpers.py
++++ b/agent/agent_runtime_helpers.py
+@@ -592,6 +592,8 @@ def recover_with_credential_pool(
+ 
+     def _rotate_and_swap(default_status: int, label: str, *, bench: bool = False) -> bool:
+         """Rotate away from the failed credential; True when a new entry was swapped in."""
++        if getattr(agent, "_pinned_account", None):
++            return False
+         rotate_status = status_code if status_code is not None else default_status
+         kwargs = {
+             "status_code": rotate_status,
+diff --git a/agent/anthropic_credentials.py b/agent/anthropic_credentials.py
+index 13187cdc94..0e33b2aedf 100644
+--- a/agent/anthropic_credentials.py
++++ b/agent/anthropic_credentials.py
+@@ -949,6 +949,35 @@ def _generate_pkce() -> tuple:
+     return verifier, challenge
+ 
+ 
++def begin_hermes_oauth_login() -> dict[str, str]:
++    """Browser URL plus the PKCE secrets the dashboard paste step must keep."""
++    from urllib.parse import urlencode
++
++    verifier, challenge = _generate_pkce()
++    oauth_state = secrets.token_urlsafe(32)
++    params = {
++        "code": "true", "client_id": _OAUTH_CLIENT_ID, "response_type": "code", "redirect_uri": _OAUTH_REDIRECT_URI,
++        "scope": _OAUTH_SCOPES, "code_challenge": challenge, "code_challenge_method": "S256", "state": oauth_state,
++    }
++    return {"auth_url": f"https://claude.ai/oauth/authorize?{urlencode(params)}", "verifier": verifier, "state": oauth_state}
++
++
++def finish_hermes_oauth_login(auth_code: str, *, verifier: str, expected_state: str) -> Optional[dict[str, Any]]:
++    """Exchange a pasted Claude code. Returns None when the state does not match."""
++    splits = (auth_code or "").strip().split("#")
++    code, received_state = splits[0], (splits[1] if len(splits) > 1 else "")
++    if not code or received_state != expected_state:
++        return None
++    exchange_data = json.dumps({
++        "grant_type": "authorization_code", "client_id": _OAUTH_CLIENT_ID, "code": code, "state": received_state,
++        "redirect_uri": _OAUTH_REDIRECT_URI, "code_verifier": verifier,
++    }).encode()
++    result = _post_oauth_token(exchange_data, content_type="application/json", timeout=15, what="exchange")
++    if not isinstance(result, dict) or not result.get("access_token"):
++        return None
++    return _oauth_token_state(result)
++
++
+ def run_hermes_oauth_login_pure() -> Optional[dict[str, Any]]:
+     """Run Hermes-native OAuth PKCE flow and return credential state."""
+     import webbrowser
+diff --git a/apps/desktop/e2e/core/session-tab-append.spec.ts b/apps/desktop/e2e/core/session-tab-append.spec.ts
+new file mode 100644
+index 0000000000..7a09edf60d
+--- /dev/null
++++ b/apps/desktop/e2e/core/session-tab-append.spec.ts
+@@ -0,0 +1,87 @@
++import * as path from 'node:path'
++
++import { _electron, expect, test } from '@playwright/test'
++
++import { coreAppEnv, createCoreSandbox, launchCoreApp, waitForInteractive, writeProviderHome } from './harness'
++import { startScriptedProvider } from './provider'
++
++test('ordinary new and saved sessions append and activate a tab without replacing drafts', async () => {
++  const provider = await startScriptedProvider()
++  const sandbox = createCoreSandbox('session-tab-append')
++  const prompt = 'U1-tabappend Save this conversation'
++  const reply = 'Saved conversation reply'
++  const draft = 'Keep this unsent draft'
++  provider.script('U1-tabappend', [{ text: [reply] }])
++  writeProviderHome(sandbox.hermesHome, provider.url)
++
++  const env = coreAppEnv(sandbox, {
++    HERMES_INSTALL_STATE_DIR: path.join(sandbox.root, 'install-state'),
++    HERMES_DISABLE_LAZY_INSTALLS: '1',
++    HERMES_DESKTOP_ISOLATED_BACKEND: '1'
++  })
++  const executablePath = process.env.HERMES_E2E_TAB_PACKAGE
++  const launch = async () => {
++    if (!executablePath) {
++      return launchCoreApp(env)
++    }
++
++    const app = await _electron.launch({ executablePath, env, args: ['--disable-gpu', '--no-sandbox'] })
++
++    return { app, page: await app.firstWindow() }
++  }
++  const { app, page } = await launch()
++  const newSession = page.locator('[data-tour="sidebar-nav-new-session"]')
++  const tabs = page.locator('[data-tree-tab="workspace"], [data-tree-tab^="session-tile:"]').filter({ visible: true })
++  const composer = page.locator(
++    '[data-composer-target]:not([data-pane-hidden] [data-composer-target]) [contenteditable="true"]'
++  ).last()
++  const order = () => tabs.evaluateAll(items => items.map(item => item.getAttribute('data-tree-tab')))
++
++  try {
++    await waitForInteractive(app, page)
++    const originalTabs = await order()
++
++    await newSession.click()
++    await expect(tabs).toHaveCount(originalTabs.length + 1)
++    await expect(tabs.last()).toHaveAttribute('aria-selected', 'true')
++    expect((await order()).slice(0, -1)).toEqual(originalTabs)
++    await composer.fill(prompt)
++    await composer.press('Enter')
++    await expect(page.getByText(reply, { exact: true }).filter({ visible: true })).toBeVisible()
++
++    await newSession.click()
++    await expect(tabs).toHaveCount(originalTabs.length + 2)
++    await expect(tabs.last()).toHaveAttribute('aria-selected', 'true')
++    await composer.fill(draft)
++    const draftTab = tabs.last()
++    const draftId = await draftTab.getAttribute('data-tree-tab')
++    const beforeThird = await order()
++
++    await newSession.click()
++    await expect(tabs).toHaveCount(originalTabs.length + 3)
++    await expect(tabs.last()).toHaveAttribute('aria-selected', 'true')
++    expect((await order()).slice(0, -1)).toEqual(beforeThird)
++
++    const row = page.locator('[data-slot="sidebar"] button').filter({ hasText: prompt }).first()
++    const beforeFocus = await order()
++    await row.click()
++    await expect(page.getByText(reply, { exact: true }).filter({ visible: true })).toBeVisible()
++    expect(await order()).toEqual(beforeFocus)
++
++    await tabs.and(page.locator('[aria-selected="true"]')).click({ button: 'middle' })
++    await expect(tabs).toHaveCount(originalTabs.length + 2)
++    const beforeReopen = await order()
++    await row.click()
++    await row.click()
++    await expect(tabs).toHaveCount(originalTabs.length + 3)
++    await expect(tabs.last()).toHaveAttribute('aria-selected', 'true')
++    expect((await order()).slice(0, -1)).toEqual(beforeReopen)
++
++    await tabs.and(page.locator(`[data-tree-tab="${draftId}"]`)).click()
++    await expect(composer).toHaveText(draft)
++  } finally {
++    await app.close().catch(() => undefined)
++    await provider.close()
++    sandbox.cleanup()
++  }
++})
+diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
+index 602ef95955..2301d657a5 100644
+--- a/apps/desktop/electron/main.ts
++++ b/apps/desktop/electron/main.ts
+@@ -1256,7 +1256,13 @@ if (INSTALL_STAMP) {
+ 
+ const DESKTOP_PROFILE_CONFIG_PATH: string = path.join(app.getPath('userData'), 'active-profile.json')
+ 
++import { pulseSnapshot } from './team-pulse'
+ const HERMES_HOME: string = resolveMainHermesHome(app.getPath('home'))
++ipcMain.handle('hermes:team-pulse', event => {
++  const win = BrowserWindow.fromWebContents(event.sender)
++  if (!win || win.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame) return null
++  try { return pulseSnapshot(HERMES_HOME) } catch { return null }
++})
+ 
+ // #77311: `desktop.electron_flags` and the renderer heap ceiling
+ // (`desktop.renderer_max_old_space_mb`) used to reach Chromium only through
+diff --git a/apps/desktop/electron/preload.ts b/apps/desktop/electron/preload.ts
+index 8bfff4e1c6..074b703dd7 100644
+--- a/apps/desktop/electron/preload.ts
++++ b/apps/desktop/electron/preload.ts
+@@ -31,6 +31,7 @@ const localSkin = ipcRenderer.sendSync('hermes:skin:local')
+ const uiPreferencesSnapshot = ipcRenderer.sendSync('hermes:ui-preferences:snapshot')
+ 
+ contextBridge.exposeInMainWorld('hermesDesktop', {
++  teamPulse: () => ipcRenderer.invoke('hermes:team-pulse'),
+   glassSupported: translucencySupport?.glass === true,
+   translucencySupported: translucencySupport?.translucency === true,
+   // Launch-flag fact: the app was started with --local, so the renderer may
+diff --git a/apps/desktop/electron/team-pulse.ts b/apps/desktop/electron/team-pulse.ts
+new file mode 100644
+index 0000000000..72d0a36054
+--- /dev/null
++++ b/apps/desktop/electron/team-pulse.ts
+@@ -0,0 +1,244 @@
++import { DatabaseSync } from 'node:sqlite'
++import { join } from 'node:path'
++import { existsSync } from 'node:fs'
++export function pulseBoard(home: string) {
++  const file = join(home, 'kanban', 'boards', 'photo-team', 'kanban.db')
++  if (!existsSync(file)) return []
++  const db = new DatabaseSync(file, { readOnly: true, allowExtension: false })
++  try {
++    return db
++      .prepare(
++        `SELECT coalesce(nullif(model_override,''),'Kanban') AS model,t.status AS status,
++   substr(t.title,1,100) AS detail, r.started_at*1000 AS start FROM tasks t LEFT JOIN task_runs r ON r.id=t.current_run_id
++   WHERE t.status IN ('running','ready','todo','blocked','triage') ORDER BY t.status='running' DESC LIMIT 100`
++      )
++      .all()
++  } finally {
++    db.close()
++  }
++}
++import { readFileSync, statSync } from 'node:fs'
++import { execFile } from 'node:child_process'
++import { parse } from 'yaml'
++type Source = { provider: string; base: string; port: string }
++type Entry = { model: string; provider: string; status: string; local: true; gpu?: string; detail: string }
++const last = new Map<string, Entry[]>()
++let cache: Promise<Entry[]> | undefined,
++  expires = 0,
++  hardwareUntil = 0,
++  configTime = '',
++  sources: Source[] = []
++let cards = new Map<string, string>(),
++  bindings = new Map<string, string[]>()
++function endpoints(home: string) {
++  const file = join(home, 'config.yaml'),
++    stamp = file + statSync(file).mtimeMs
++  if (configTime === stamp) return sources
++  const cfg = parse(readFileSync(file, 'utf8'), { logLevel: 'silent' })
++  const out: Source[] = []
++  for (const [provider, v] of Object.entries<any>(cfg.providers ?? {}))
++    try {
++      const url = new URL(v.api || v.base_url)
++      if (
++        url.protocol !== 'http:' ||
++        !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
++        !url.port ||
++        url.username ||
++        url.password ||
++        url.search ||
++        url.hash
++      )
++        continue
++      const path = url.pathname.replace(/\/$/, '') || '/v1'
++      if (!path.endsWith('/v1')) continue
++      out.push({ provider, base: url.origin + path, port: url.port })
++    } catch {
++      continue
++    }
++  configTime = stamp
++  sources = out.slice(0, 32)
++  last.clear()
++  return sources
++}
++async function readApi(url: string) {
++  const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(1400) })
++  if (!res.ok || !res.body) throw Error('offline')
++  const reader = res.body.getReader(),
++    parts: Uint8Array[] = []
++  let size = 0
++  try {
++    for (;;) {
++      const { value, done } = await reader.read()
++      if (done) break
++      if ((size += value.length) > 2097152) throw Error('limit')
++      parts.push(value)
++    }
++  } finally {
++    await reader.cancel()
++  }
++  return JSON.parse(Buffer.concat(parts).toString())
++}
++function command(file: string, args: string[]): Promise<string> {
++  return new Promise(resolve =>
++    execFile(
++      join(process.env.SystemRoot || 'C:/Windows', 'System32', file),
++      args,
++      { windowsHide: true, timeout: 4000, maxBuffer: 2097152 },
++      (err, out) => resolve(err ? '' : String(out))
++    )
++  )
++}
++async function hardware(active: boolean) {
++  if (Date.now() < hardwareUntil) return
++  hardwareUntil = Date.now() + (active ? 12000 : 30000)
++  const query = (what: string) => command('nvidia-smi.exe', ['--query-' + what, '--format=csv,noheader'])
++  const [inventory, apps, net, engines] = await Promise.all([
++    query('gpu=index,uuid,name'),
++    active ? query('compute-apps=pid,gpu_uuid') : '',
++    active ? command('netstat.exe', ['-ano', '-p', 'tcp']) : '',
++    active
++      ? command('WindowsPowerShell/v1.0/powershell.exe', [
++          '-NoProfile',
++          '-NonInteractive',
++          '-Command',
++          `Get-CimInstance Win32_Process -Filter "Name='basalt.exe'" | ForEach-Object { if($_.CommandLine -match '([^"\\\\/]+[.]basalt)'){ Write-Output ("{0}|{1}" -f $_.ProcessId,$Matches[1]) } }`
++        ])
++      : ''
++  ])
++  const names = new Map<string, string>(),
++    next = new Map<string, string[]>(),
++    owners = new Map<string, string[]>()
++  for (const line of inventory.trim().split(/\r?\n/)) {
++    const [i, id, n] = line.split(/,\s*/)
++    if (n) {
++      const name = n.replace(/^NVIDIA (GeForce )?(RTX )?/, '')
++      names.set(i, name)
++      names.set(id, name)
++    }
++  }
++  for (const line of apps.trim().split(/\r?\n/)) {
++    const [pid, id] = line.split(/,\s*/)
++    if (names.has(id)) owners.set(pid, [...new Set([...(owners.get(pid) || []), names.get(id)!])])
++  }
++  for (const line of net.split(/\r?\n/)) {
++    const fields = line.trim().split(/\s+/)
++    if (fields[3] === 'LISTENING' && owners.has(fields[4]))
++      next.set('port:' + fields[1].split(':').pop(), owners.get(fields[4])!)
++  }
++  const seen = new Set<string>()
++  for (const line of engines.split(/\r?\n/)) {
++    const [pid, file] = line.split('|')
++    if (file && owners.has(pid)) {
++      const k = file.toLowerCase()
++      if (seen.has(k)) next.delete(k)
++      else next.set(k, owners.get(pid)!)
++      seen.add(k)
++    }
++  }
++  cards = names
++  bindings = next
++}
++export function stateOf(item: any, stats: any) {
++  const value = String(item.status?.value ?? item.status ?? '').toLowerCase()
++  if (item.asleep) return 'sleep'
++  if (['loading', 'starting', 'initializing'].includes(value)) return 'loading'
++  if (['error', 'failed'].includes(value)) return 'failed'
++  if (['unloaded', 'stopped'].includes(value)) return 'unloaded'
++  if (stats?.model === item.id && stats?.concurrency?.running > 0) return 'working'
++  return value === 'loaded' || item.loaded === true ? 'loaded' : 'available'
++}
++async function discover(home: string) {
++  const targets = endpoints(home)
++  let preset: any = {}
++  try {
++    preset = JSON.parse(readFileSync('B:/Basalt/hermes-models.json', 'utf8').replace(/^\uFEFF/, ''))
++  } catch {}
++  const results = await Promise.all(
++    targets.map(async s => {
++      try {
++        const body = await readApi(s.base + '/models')
++        if (!Array.isArray(body.data)) throw Error()
++        const data = body.data
++          .filter((x: any) => typeof x?.id === 'string' && x.id.length > 0 && x.id.length <= 512)
++          .slice(0, 128)
++        const basalt = data.some((x: any) => x.owned_by === 'basalt')
++        const stats =
++          basalt && data.some((x: any) => x.status?.value === 'loaded')
++            ? await readApi(s.base + '/status').catch(() => null)
++            : null
++        return { s, data, stats, basalt }
++      } catch {
++        return { s, data: null, stats: null, basalt: false }
++      }
++    })
++  )
++  const active = results.some(r =>
++    r.data?.some((x: any) => !['unloaded', 'failed', 'sleep'].includes(stateOf(x, r.stats)))
++  )
++  if (active && !wasActive) hardwareUntil = 0
++  wasActive = active
++  await hardware(active)
++  return results.flatMap(({ s, data, stats, basalt }) => {
++    if (!data)
++      return (last.get(s.provider) ?? []).map(row => ({
++        ...row,
++        status: 'unknown',
++        gpu: undefined,
++        detail: s.provider + ' · нет связи'
++      }))
++    const rows: Entry[] = data.map((x: any) => {
++      const status = stateOf(x, stats)
++      const spec =
++        basalt && String(preset.server?.port ?? 8080) === s.port && Array.isArray(preset.models)
++          ? preset.models.find((m: any) => m.alias === x.id)
++          : null
++      const file = String(spec?.model || '')
++        .split(/[\\/]/)
++        .pop()!
++        .toLowerCase()
++      const actual = ['unloaded', 'failed', 'sleep'].includes(status)
++        ? null
++        : file
++          ? bindings.get(file)
++          : data.length === 1
++            ? bindings.get('port:' + s.port)
++            : null
++      const planned = String(spec?.gpu ?? '')
++        .split(',')
++        .filter(Boolean)
++        .map(i => cards.get(i.trim()) || 'GPU ' + i)
++        .join(' + ')
++      const gpu = actual?.join(' + ') || (planned ? '→ ' + planned : '')
++      return {
++        provider: s.provider,
++        model: x.id,
++        status,
++        local: true,
++        gpu,
++        detail:
++          `${s.provider} :${s.port}` +
++          (actual ? ' · GPU процесса: ' + gpu : planned ? ' · По настройкам: ' + planned : ' · GPU не определена')
++      }
++    })
++    last.set(s.provider, rows)
++    return rows
++  })
++}
++let wasActive = false
++export async function pulseSnapshot(home: string) {
++  if (!cache || Date.now() >= expires) {
++    expires = Infinity
++    cache = discover(home)
++      .catch(() => [])
++      .finally(() => {
++        expires = Date.now() + 2500
++      })
++  }
++  let board: any[] = []
++  try {
++    board = pulseBoard(home)
++  } catch {
++    board = [{ model: 'Kanban', status: 'unknown' }]
++  }
++  return [...(await cache), ...board]
++}
+diff --git a/apps/desktop/src/api/canonical-protocol.test.ts b/apps/desktop/src/api/canonical-protocol.test.ts
+index 8893d74868..6c02848119 100644
+--- a/apps/desktop/src/api/canonical-protocol.test.ts
++++ b/apps/desktop/src/api/canonical-protocol.test.ts
+@@ -169,6 +169,9 @@ test('composer branch and model switch become canonical prepared mutations with
+ 
+ test('/model with --provider becomes the same canonical model mutation the CLI and ACP send', () => {
+   expect(slashMutation('/model gpt-5 --provider openai')).toEqual({ operation: 'model', payload: { model: 'gpt-5', provider: 'openai' } })
++  expect(slashMutation('/model gpt-5 --account codex:a:b --provider openai-codex')).toEqual({ operation: 'model', payload: { model: 'gpt-5', provider: 'openai-codex', account: 'codex:a:b' } })
++  expect(slashMutation('/model gpt-5 --provider openai-codex --account codex:a:b --session')).toEqual({ operation: 'model', payload: { model: 'gpt-5', provider: 'openai-codex', account: 'codex:a:b' } })
++  expect(slashMutation('/model gpt-5 --account --provider openai')).toBeNull()
+   expect(slashMutation('/model gpt-5 --provider openai --session')).toEqual({ operation: 'model', payload: { model: 'gpt-5', provider: 'openai' } })
+   expect(slashMutation('/model gpt-5 --session --provider openai')).toEqual({ operation: 'model', payload: { model: 'gpt-5', provider: 'openai' } })
+   expect(slashMutation('/model gpt-5 --session')).toEqual({ operation: 'model', payload: { model: 'gpt-5' } })
+@@ -238,10 +241,10 @@ test('the composer model picker travels as the canonical model mutation, not an
+   const protocol = new CanonicalDesktopProtocol()
+   protocol.result('session.resume', { session_id: 's' }, { session_id: 's', revision: 3, execution_generation: 2 })
+ 
+-  for (const value of ['gpt-5 --provider openrouter', 'gpt-5 --provider openrouter --session']) {
++  for (const value of ['gpt-5 --provider openrouter', 'gpt-5 --provider openrouter --session', 'gpt-5 --provider openai-codex --account codex:a:b']) {
+     const pick = protocol.prepare('config.set', { session_id: 's', key: 'model', value })
+     expect(protocol.wire('config.set', pick)).toBe('session.mutate')
+-    expect(pick).toEqual({ session_id: 's', request_id: expect.any(String), expected_revision: 3, expected_generation: 2, operation: 'model', payload: { model: 'gpt-5', provider: 'openrouter' } })
++    expect(pick).toEqual({ session_id: 's', request_id: expect.any(String), expected_revision: 3, expected_generation: 2, operation: 'model', payload: { model: 'gpt-5', provider: value.includes('openai-codex') ? 'openai-codex' : 'openrouter', ...(value.includes('--account') ? { account: 'codex:a:b' } : {}) } })
+     expect(protocol.result('config.set', pick, { session_id: 's', revision: 4, operation: 'model', model: 'gpt-5', provider: 'openrouter' })).toMatchObject({ ok: true, model: 'gpt-5' })
+     protocol.result('session.resume', { session_id: 's' }, { session_id: 's', revision: 3, execution_generation: 2 })
+   }
+@@ -251,6 +254,18 @@ test('the composer model picker travels as the canonical model mutation, not an
+   expect(protocol.wire('config.set', protocol.prepare('config.set', { session_id: 's', key: 'model', value: 'gpt-5 --global' }))).toBe('config.set')
+ })
+ 
++test('the composer routes the exact Basalt model name containing spaces', () => {
++  const protocol = new CanonicalDesktopProtocol()
++  protocol.result('session.resume', { session_id: 's' }, { session_id: 's', revision: 3, execution_generation: 2 })
++  for (const suffix of ['', ' --session']) {
++    const pick = protocol.prepare('config.set', { session_id: 's', key: 'model', value: `Inkling 2 Mini --provider basalt${suffix}` })
++    expect(protocol.wire('config.set', pick)).toBe('session.mutate')
++    expect(pick).toMatchObject({ operation: 'model', payload: { model: 'Inkling 2 Mini', provider: 'basalt' } })
++  }
++  const unsupported = protocol.prepare('config.set', { session_id: 's', key: 'model', value: 'Inkling 2 Mini --global --provider basalt' })
++  expect(protocol.wire('config.set', unsupported)).toBe('config.set')
++})
++
+ test('a message-level branch carries its durable boundary row; a whole-chat branch copies everything', () => {
+   const protocol = new CanonicalDesktopProtocol()
+   protocol.result('session.resume', { session_id: 's' }, { session_id: 's', revision: 3, execution_generation: 1 })
+diff --git a/apps/desktop/src/api/canonical-protocol.ts b/apps/desktop/src/api/canonical-protocol.ts
+index 555d470da7..bff81f062c 100644
+--- a/apps/desktop/src/api/canonical-protocol.ts
++++ b/apps/desktop/src/api/canonical-protocol.ts
+@@ -84,20 +84,41 @@ export function slashMutation(command: string): { operation: string; payload: Re
+   return { operation: name, payload: arg ? { [field]: arg } : {} }
+ }
+ 
+-// The composer picker's `config.set key=model` value: `<model> --provider <id> [--session]`. The
+-// canonical model mutation is always session-scoped policy (the authority never rewrites
+-// config.yaml from it), so `--session` carries no extra meaning; any other flag has no canonical
+-// field and stays on config.set for the authority to refuse explicitly.
+-export function pickerModelMutation(value: unknown): { model: string; provider: string } | null {
+-  const [model, ...flags] = String(value ?? '').trim().split(/\s+/)
+-  const sessionOnly = flags.at(-1) === '--session'
+-  const rest = sessionOnly ? flags.slice(0, -1) : flags
+-
+-  if (!model || model.startsWith('-') || rest.length !== 2 || rest[0] !== '--provider' || !rest[1] || rest[1].startsWith('-')) {
++// The composer picker's `config.set key=model` value:
++// `<model> --provider <id> [--account <id>] [--session]`. The canonical model mutation is always
++// session-scoped policy (the authority never rewrites config.yaml from it), so `--session` carries
++// no extra meaning. `--account` is the pooled login the row was picked from. Any other flag has no
++// canonical field and stays on config.set for the authority to refuse explicitly.
++export function pickerModelMutation(value: unknown): { model: string; provider: string; account?: string } | null {
++  const raw = String(value ?? '').trim().split(/\s+/)
++  let account = ''
++  const parts: string[] = []
++
++  for (let i = 0; i < raw.length; i++) {
++    if (raw[i] !== '--account') {
++      parts.push(raw[i])
++      continue
++    }
++
++    const id = raw[i + 1]
++
++    if (!id || id.startsWith('-') || account) { return null }
++
++    account = id
++    i++
++  }
++
++  const end = parts.at(-1) === '--session' ? parts.length - 1 : parts.length
++  const provider = parts[end - 1]
++  const modelParts = parts.slice(0, end - 2)
++
++  if (end < 3 || parts[end - 2] !== '--provider' || !provider || provider.startsWith('-') || !modelParts.length || modelParts.some(part => part.startsWith('-'))) {
+     return null
+   }
+ 
+-  return { model, provider: rest[1] }
++  const pick = { model: modelParts.join(' '), provider }
++
++  return account ? { ...pick, account } : pick
+ }
+ 
+ function mutationSummary(operation: string, value: Record<string, unknown>): string {
+diff --git a/apps/desktop/src/app/chat/new-session-drag.ts b/apps/desktop/src/app/chat/new-session-drag.ts
+index ee7e7a5d28..1389d4f857 100644
+--- a/apps/desktop/src/app/chat/new-session-drag.ts
++++ b/apps/desktop/src/app/chat/new-session-drag.ts
+@@ -53,6 +53,8 @@ export type NewSessionSplitHandler = (
+     route?: AgentProfileRoute | null
+     /** Bind the create to the project row's armed New chat (`$pendingPortalProjectForNewChat`). */
+     claimPendingProject?: boolean
++    /** Ordinary New chat: always append a tab, even while another create is pending. */
++    freshTab?: boolean
+   }
+ ) => void
+ 
+diff --git a/apps/desktop/src/app/chat/new-session-tab.test.tsx b/apps/desktop/src/app/chat/new-session-tab.test.tsx
+index 4b959abcba..262ef9ae2b 100644
+--- a/apps/desktop/src/app/chat/new-session-tab.test.tsx
++++ b/apps/desktop/src/app/chat/new-session-tab.test.tsx
+@@ -155,7 +155,7 @@ beforeEach(async () => {
+   window.hermesDesktop = { profile: { setDefault: async (route: DesktopProfileRoute) => route } } as never
+   vi.mocked(requestGatewayForAgent).mockReset()
+   await setDefaultProfile(OLD)
+-  // Main shows a loaded conversation, so the "+" has no blank main to front.
++  // Start with an existing conversation in the main tab.
+   session.$selectedStoredSessionId.set('loaded-chat')
+   session.setActiveSessionId('existing-runtime')
+ })
+@@ -166,21 +166,25 @@ afterEach(() => {
+   vi.clearAllMocks()
+ })
+ 
+-describe('the registered New session "+" action (#145594)', () => {
+-  it('fronts a blank main instead of creating a session', async () => {
++describe('the registered New session "+" action', () => {
++  it('creates separate tabs even when main is blank', async () => {
+     session.$selectedStoredSessionId.set(null)
+     session.setActiveSessionId(null)
++    const releases = holdCreates()
+     const plus = mountPlus()
+ 
+     plus()
+     plus()
+     plus()
+     await flush()
++    await act(async () => releases.forEach(release => release()))
++    await flush()
+ 
+-    expect(creates()).toHaveLength(0)
++    expect(creates()).toHaveLength(3)
++    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['draft-1', 'draft-2', 'draft-3'])
+   })
+ 
+-  it('keeps a still-pending create single-flight: repeated clicks land on that one draft', async () => {
++  it('creates a separate draft for each click while another create is pending', async () => {
+     const releases = holdCreates()
+     const plus = mountPlus()
+ 
+@@ -192,13 +196,8 @@ describe('the registered New session "+" action (#145594)', () => {
+     await act(async () => releases.forEach(release => release()))
+     await flush()
+ 
+-    expect(creates()).toHaveLength(1)
+-    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['draft-1'])
+-
+-    // Settled: the draft is now a real blank tab, and "+" keeps fronting it.
+-    plus()
+-    await flush()
+-    expect(creates()).toHaveLength(1)
++    expect(creates()).toHaveLength(3)
++    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['draft-1', 'draft-2', 'draft-3'])
+   })
+ 
+   it('a failed create does not latch the "+" shut', async () => {
+@@ -241,10 +240,19 @@ describe('the registered New session "+" action (#145594)', () => {
+     // The old owner's draft is left intact, not re-homed.
+     expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['old-draft', 'new-draft'])
+ 
+-    // Same owner as the default again: the blank draft is fronted, not duplicated.
++    vi.mocked(requestGatewayForAgent).mockResolvedValueOnce({
++      session_id: 'rt-another',
++      stored_session_id: 'another-draft',
++      info: {}
++    })
+     plus()
+     await flush()
+-    expect(creates()).toHaveLength(2)
++    expect(creates()).toHaveLength(3)
++    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual([
++      'old-draft',
++      'new-draft',
++      'another-draft'
++    ])
+   })
+ })
+ 
+diff --git a/apps/desktop/src/app/chat/new-session-tab.ts b/apps/desktop/src/app/chat/new-session-tab.ts
+index 3a3a84ead4..f737bd5997 100644
+--- a/apps/desktop/src/app/chat/new-session-tab.ts
++++ b/apps/desktop/src/app/chat/new-session-tab.ts
+@@ -5,7 +5,6 @@ import { $workspaceMode, $workspaceNewSessionTarget, $workspaceOwnerKey } from '
+ import { type AgentProfileRoute, normalizeProfileKey } from '@/store/profile'
+ 
+ import type { NewSessionSplitHandler } from './new-session-drag'
+-import { frontUntouchedDraftTab } from './reuse-draft-tab'
+ 
+ type OpenNewSessionTile = ReturnType<typeof useSessionActions>['openNewSessionTile']
+ type TabTarget = Parameters<NewSessionSplitHandler>[1]
+@@ -63,9 +62,9 @@ function singleFlight(key: string, create: () => Promise<void>): void {
+  * the workspace zone) WITHOUT polluting the session list. Created
+  * `listed: false`, so each new tab's in-memory session stays out of the
+  * sidebar until its first message persists a turn and a refresh surfaces it —
+- * Cursor-style. Several may be open, but only one blank: an untouched draft
+- * (main or a tab) of the default owner is fronted instead of minting a
+- * twin, and so is a draft still being created (#145594).
++ * Cursor-style. EVERY action appends its own tab, even while another draft is
++ * pending or an untouched blank tab is open — a new session never replaces
++ * the tab you were typing in.
+  *
+  * Bot Mode aims the "+" at the selected bot's own profile. Anything short of
+  * an exact route — a group chat's `blocked` target, an orphaned roster row —
+@@ -91,11 +90,19 @@ export function openNewSessionTab(openNewSessionTile: OpenNewSessionTile): void
+     return
+   }
+ 
+-  if (pendingCreates.has(DEFAULT_TAB_KEY) || frontUntouchedDraftTab()) {
+-    return
+-  }
++  // Always mint a new tab; the pending set only drives the "+" busy glyph,
++  // it never swallows a click.
++  const create = openNewSessionTile('center', { listed: false })
++
++  pendingCreates.set(DEFAULT_TAB_KEY, create)
++  $pendingNewSessionTabs.set(new Set(pendingCreates.keys()))
+ 
+-  singleFlight(DEFAULT_TAB_KEY, () => openNewSessionTile('center', { listed: false }))
++  void create.finally(() => {
++    if (pendingCreates.get(DEFAULT_TAB_KEY) === create) {
++      pendingCreates.delete(DEFAULT_TAB_KEY)
++      $pendingNewSessionTabs.set(new Set(pendingCreates.keys()))
++    }
++  })
+ }
+ 
+ /**
+@@ -108,13 +115,17 @@ export function openNewSessionTab(openNewSessionTile: OpenNewSessionTile): void
+  * claim (a phantom "New chat" row), and folderless projects of one agent share a key.
+  */
+ export function openNewSessionTabFor(openNewSessionTile: OpenNewSessionTile, target?: TabTarget): void {
+-  const create = () => openNewSessionTile('center', { ...target, listed: false })
++  const { freshTab, ...rest } = target ?? {}
++  const create = () => openNewSessionTile('center', { ...rest, listed: false })
+ 
+-  if (target?.claimPendingProject) {
++  // A project "+" and the ordinary New chat button each mint their own tab.
++  // Other "+" actions stay single-flight so a second click during a slow
++  // session.create does not open a twin.
++  if (rest.claimPendingProject || freshTab) {
+     void create()
+ 
+     return
+   }
+ 
+-  singleFlight(newSessionTabKey(target), create)
++  singleFlight(newSessionTabKey(rest), create)
+ }
+diff --git a/apps/desktop/src/app/chat/sidebar/index.tsx b/apps/desktop/src/app/chat/sidebar/index.tsx
+index 1c9a30158d..0d392f5d98 100644
+--- a/apps/desktop/src/app/chat/sidebar/index.tsx
++++ b/apps/desktop/src/app/chat/sidebar/index.tsx
+@@ -153,6 +153,7 @@ import { navItemActive, NavItemTrailing, useSidebarNavItems } from './nav-items'
+ import { orderByIds, reconcileOrderIds, resolveManualSessionOrderIds, sameIds } from './order'
+ import { filterSessionsByProfileScope } from './profile-scope'
+ import { ProfileRail } from './profile-switcher'
++import { TeamPulse } from './team-pulse'
+ import { ProjectDialog } from './project-dialog'
+ import { filterToSessionBearingProjects, resolveLiveProjectFilter } from './project-filter'
+ import {
+@@ -1960,6 +1961,7 @@ export function ChatSidebar({
+ 
+         {!showSessionSections && <SidebarBlankState onNewProject={openProjectCreate} />}
+ 
++        <TeamPulse />
+         {/* Off, the statusbar's profile dropdown (beside the gateway switcher)
+             takes over — the rail is a duplicate door for bot-only setups. */}
+         {profileRailVisible && (
+diff --git a/apps/desktop/src/app/chat/sidebar/pulse-model.ts b/apps/desktop/src/app/chat/sidebar/pulse-model.ts
+new file mode 100644
+index 0000000000..0f7b606f66
+--- /dev/null
++++ b/apps/desktop/src/app/chat/sidebar/pulse-model.ts
+@@ -0,0 +1,65 @@
++export type Signal = {
++  model: string
++  status: string
++  provider?: string
++  detail?: string
++  start?: number
++  gpu?: string
++  local?: boolean
++}
++export const defaults = ['Astra', 'Sol', 'Luna']
++const order = [
++  'idle',
++  'unloaded',
++  'available',
++  'unknown',
++  'sleep',
++  'loaded',
++  'todo',
++  'ready',
++  'background',
++  'running',
++  'working',
++  'loading',
++  'tool',
++  'stalled',
++  'needs-input',
++  'triage',
++  'blocked',
++  'failed'
++]
++export function combine(current: string, signals: Signal[], provider = '') {
++  type Row = Signal & { name: string; key: string; lines: Signal[]; selected: boolean }
++  const map = new Map<string, Row>()
++  const all: Signal[] = [
++    ...defaults.map(model => ({ model, status: 'idle' })),
++    ...signals,
++    { model: current, provider, status: 'idle' }
++  ]
++  for (const row of all) {
++    if (!row.model) continue
++    const candidates = signals.filter(s => s.provider && s.model === row.model)
++    const providers = new Set(candidates.map(s => s.provider?.toLowerCase()))
++    const route =
++      row.provider?.toLowerCase() || (providers.size === 1 ? candidates[0]?.provider?.toLowerCase() : '') || ''
++    const local = candidates.some(s => s.local && s.provider?.toLowerCase() === route)
++    const alias = !local && row.model.match(/^(?:.*\/)?gpt-\d+(?:\.\d+)?-(astra|sol|luna)$/i)?.[1]?.toLowerCase()
++    const name = alias ? alias[0].toUpperCase() + alias.slice(1) : row.model
++    const key = !local && defaults.includes(name) ? name : JSON.stringify([route, name])
++    const prev = map.get(key),
++      lines = prev?.lines ?? []
++    if (row.status !== 'idle') lines.push(row)
++    const top = !prev || order.indexOf(row.status) >= order.indexOf(prev.status) ? row : prev
++    map.set(key, {
++      ...top,
++      key,
++      name,
++      lines,
++      provider: route,
++      local: local || !!row.local,
++      gpu: row.gpu || prev?.gpu,
++      selected: row === all.at(-1)
++    })
++  }
++  return [...map.values()]
++}
+diff --git a/apps/desktop/src/app/chat/sidebar/simplified-global-nav.test.tsx b/apps/desktop/src/app/chat/sidebar/simplified-global-nav.test.tsx
+index ccf68c4f76..0fb3c8f717 100644
+--- a/apps/desktop/src/app/chat/sidebar/simplified-global-nav.test.tsx
++++ b/apps/desktop/src/app/chat/sidebar/simplified-global-nav.test.tsx
+@@ -57,6 +57,13 @@ afterEach(() => {
+   $updateOverlayOpen.set(false)
+ })
+ 
++it('places the model stack directly above the notifications footer', () => {
++  mount()
++  const panel = screen.getByRole('region', {name:'Активность моделей'})
++  expect(panel.nextElementSibling?.classList.contains('portal-rail-foot')).toBe(true)
++  expect([...panel.querySelectorAll('[data-pulse-card]')].map(el=>el.getAttribute('data-pulse-card')).slice(0,3)).toEqual(['Astra','Sol','Luna'])
++})
++
+ /** A page that owns a sidebar panel (Agents, Schedules, Settings) is on screen. */
+ function PanelPage() {
+   usePageSidebarOpen()
+diff --git a/apps/desktop/src/app/chat/sidebar/simplified-global-nav.tsx b/apps/desktop/src/app/chat/sidebar/simplified-global-nav.tsx
+index 37b6dda9a9..522de60929 100644
+--- a/apps/desktop/src/app/chat/sidebar/simplified-global-nav.tsx
++++ b/apps/desktop/src/app/chat/sidebar/simplified-global-nav.tsx
+@@ -76,6 +76,7 @@ import { $openSheet } from '../../shell/shell-sheet'
+ import type { SidebarNavItem } from '../../types'
+ 
+ import { INBOX_NAV_ITEM, inboxNavShown } from './inbox-nav-badge'
++import { TeamPulse } from './team-pulse'
+ import { useIaNavigationMetrics } from './use-ia-navigation-metrics'
+ import { useSimplifiedPluginPages } from './use-simplified-plugin-pages'
+ 
+@@ -1023,6 +1024,7 @@ export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavP
+           </div>
+         </>
+       )}
++      {!collapsed && <TeamPulse />}
+       <div className="portal-rail-group portal-rail-foot">
+         {footer}
+         <PortalUpdateRow />
+diff --git a/apps/desktop/src/app/chat/sidebar/simplified-new-session.tsx b/apps/desktop/src/app/chat/sidebar/simplified-new-session.tsx
+index 3f82b16382..88cee9054e 100644
+--- a/apps/desktop/src/app/chat/sidebar/simplified-new-session.tsx
++++ b/apps/desktop/src/app/chat/sidebar/simplified-new-session.tsx
+@@ -172,6 +172,18 @@ export function SimplifiedNewSession({
+     setOpen(next)
+   }
+ 
++  function openAgent(agent: Parameters<typeof startSimplifiedAgentSession>[0]) {
++    // The portal host can stack a tab. Without that callback (tests, older
++    // hosts) keep the fresh-draft path, which replaces the open chat.
++    if (onSplit) {
++      onSplit('center', { ...newSessionSplitTarget(agent), freshTab: true })
++
++      return
++    }
++
++    startSimplifiedAgentSession(agent)
++  }
++
+   /** The row's command. Answers whether it opened a chat, so the keyboard shortcut falls back to the
+    *  shell's own fresh draft when this row has nothing to start (see the claim below). */
+   function request(): boolean {
+@@ -180,7 +192,7 @@ export function SimplifiedNewSession({
+ 
+     if (selected) {
+       recordIaAction('ia.new_session.specific')
+-      startSimplifiedAgentSession(selected)
++      openAgent(selected)
+ 
+       return true
+     }
+@@ -202,10 +214,10 @@ export function SimplifiedNewSession({
+ 
+     if (agent) {
+       recordIaAction('ia.new_session.specific')
+-      startSimplifiedAgentSession(agent)
++      openAgent(agent)
+     } else {
+       recordIaAction('ia.new_session.default')
+-      startSimplifiedAgentSession({ connectionId: owner, profile: defaultProfile })
++      openAgent({ connectionId: owner, profile: defaultProfile })
+     }
+   }
+ 
+diff --git a/apps/desktop/src/app/chat/sidebar/team-pulse.test.ts b/apps/desktop/src/app/chat/sidebar/team-pulse.test.ts
+new file mode 100644
+index 0000000000..3c2cd45c52
+--- /dev/null
++++ b/apps/desktop/src/app/chat/sidebar/team-pulse.test.ts
+@@ -0,0 +1,42 @@
++import { expect, it } from 'vitest'
++import { combine } from './pulse-model'
++it('separates local models, queue, background and live turns', () => {
++  const rows = combine('Qwen 4', [
++    { model: 'gpt-6.3-astra', status: 'background' },
++    { model: 'gpt-6.3-astra', status: 'working' },
++    { model: 'Qwen 4', status: 'working' },
++    { model: 'llama-local', status: 'needs-input' },
++    { model: 'gpt-6-luna', status: 'todo' }
++  ])
++  expect(rows.map(r => [r.name, r.status])).toEqual([
++    ['Astra', 'working'],
++    ['Sol', 'idle'],
++    ['Luna', 'todo'],
++    ['Qwen 4', 'working'],
++    ['llama-local', 'needs-input']
++  ])
++  expect(combine('Qwen 4', []).at(-1)?.status).toBe('idle')
++})
++it('splits identical names by provider and keeps residency separate from turns', () => {
++  const rows = combine(
++    'Same',
++    [
++      { model: 'Same', provider: 'a', status: 'loaded', gpu: '5070 Ti' },
++      { model: 'Same', provider: 'b', status: 'loaded', gpu: '5090' },
++      { model: 'Same', provider: 'b', status: 'tool' }
++    ],
++    'b'
++  )
++  expect(rows.slice(3).map(r => [r.provider, r.status, r.gpu])).toEqual([
++    ['a', 'loaded', '5070 Ti'],
++    ['b', 'tool', '5090']
++  ])
++})
++it('does not infer work from residency, or assign ambiguous turns to a GPU', () => {
++  const rows = combine('', [
++    { model: 'X', provider: 'a', status: 'loading' },
++    { model: 'X', provider: 'b', status: 'unloaded' },
++    { model: 'X', status: 'working' }
++  ])
++  expect(rows.slice(3).map(r => r.status)).toEqual(['loading', 'unloaded', 'working'])
++})
+diff --git a/apps/desktop/src/app/chat/sidebar/team-pulse.tsx b/apps/desktop/src/app/chat/sidebar/team-pulse.tsx
+new file mode 100644
+index 0000000000..010c9bf590
+--- /dev/null
++++ b/apps/desktop/src/app/chat/sidebar/team-pulse.tsx
+@@ -0,0 +1,293 @@
++import { useEffect, useState } from 'react'
++import { $currentModel, $currentProvider, $sessions } from '@/store/session'
++import { $sessionStates } from '@/store/session-states'
++import { $sessionDotStateById } from '@/store/session-dot-state'
++import { defaults, combine, type Signal } from './pulse-model'
++
++const labels: Record<string, string> = {
++  idle: 'Свободна',
++  working: 'Думает',
++  loading: 'Загружается',
++  loaded: 'Загружена',
++  unloaded: 'Выгружена',
++  sleep: 'Сон',
++  available: 'Доступна',
++  failed: 'Ошибка',
++  tool: 'Действие',
++  background: 'В фоне',
++  running: 'Задание',
++  stalled: 'Тишина',
++  'needs-input': 'Ждёт вас',
++  todo: 'В очереди',
++  ready: 'На старте',
++  blocked: 'Блокировка',
++  triage: 'Проверка',
++  unknown: 'Нет связи'
++}
++function tone(s: string) {
++  if (['blocked', 'triage', 'unknown', 'failed'].includes(s)) return '#ec6576'
++  if (['needs-input', 'stalled'].includes(s)) return '#e59b29'
++  if (['working', 'running'].includes(s)) return '#1eb888'
++  if (s === 'loading') return '#dca23e'
++  if (s === 'loaded') return '#43b7b3'
++  if (['available', 'sleep', 'unloaded'].includes(s)) return 'var(--dt-muted-foreground)'
++  if (s === 'tool' || s === 'background') return '#459ee8'
++  return s === 'idle' ? 'var(--dt-muted-foreground)' : '#a484e8'
++}
++function snapshot(board: Signal[]) {
++  const dots = $sessionDotStateById.get(),
++    seen = new Set<string>(),
++    signals: Signal[] = []
++  for (const [id, s] of Object.entries($sessionStates.get())) {
++    if (!s) continue
++    const key = s.storedSessionId || id
++    const status = s.needsInput
++      ? 'needs-input'
++      : dots[key] === 'stalled'
++        ? 'stalled'
++        : s.busy || s.turnLive || s.awaitingResponse
++          ? 'working'
++          : dots[key]
++    if (!status || ['draft', 'unread', 'idle'].includes(status) || !s.model) continue
++    seen.add(key)
++    const part = s.messages
++      .at(-1)
++      ?.parts.findLast(p => p.type === 'tool-call' && !p.completedAt && !p.interrupted && p.result === undefined)
++    const tool = part?.type === 'tool-call' ? part.toolName : ''
++    signals.push({
++      model: s.model,
++      provider: s.provider || undefined,
++      status: tool && status === 'working' ? 'tool' : status,
++      start: s.turnStartedAt || undefined,
++      detail: [s.provider, tool].filter(Boolean).join(' · ')
++    })
++  }
++  for (const s of $sessions.get()) {
++    const status = dots[s.id]
++    if (!seen.has(s.id) && s.model && status && !['idle', 'unread', 'draft'].includes(status))
++      signals.push({ model: s.model, status, detail: s.title || 'Чат' })
++  }
++  return combine($currentModel.get(), board.concat(signals), $currentProvider.get())
++}
++const pref = 'team-pulse.height.3'
++const clamp = (n: number) => Math.min(800, Math.max(94, n))
++export function TeamPulse() {
++  const [height, setHeight] = useState(() => clamp(Number(localStorage.getItem(pref)) || 230))
++  const [rows, setRows] = useState(() => snapshot([])),
++    [open, select] = useState('')
++  useEffect(() => {
++    let off = false,
++      timer = 0
++    const tick = async () => {
++      const api = (window as unknown as { hermesDesktop?: { teamPulse?: () => Promise<Signal[] | null> } })
++        .hermesDesktop
++      let board: Signal[] | null = []
++      try {
++        if (api?.teamPulse) board = await api.teamPulse()
++      } catch {
++        board = null
++      }
++      if (off) return
++      setRows(snapshot(board ?? [{ model: 'Kanban', status: 'unknown' }]))
++      timer = window.setTimeout(tick, 1000)
++    }
++    void tick()
++    return () => {
++      off = true
++      clearTimeout(timer)
++    }
++  }, [])
++  const resize = (n: number) => {
++    setHeight(clamp(n))
++    localStorage.setItem(pref, String(clamp(n)))
++  }
++  type Item = (typeof rows)[number]
++  const [manage, setManage] = useState(false)
++  type Pref = { mode: string; model: string; provider?: string }
++  const [prefs, save] = useState<Record<string, Pref>>(() => {
++    try {
++      return JSON.parse(localStorage.getItem('pulse.prefs.2') || '{}') ?? {}
++    } catch {
++      return {}
++    }
++  })
++  const mode = (key: string) => prefs[key]?.mode ?? (defaults.includes(key) ? 'pin' : 'auto')
++  const set = (r: Item, value: string) => {
++    const next = { ...prefs, [r.key]: { mode: value, model: r.name, provider: r.provider } }
++    save(next)
++    localStorage.setItem('pulse.prefs.2', JSON.stringify(next))
++  }
++  const list = [...rows]
++  for (const [key, p] of Object.entries(prefs))
++    if (p.mode !== 'auto' && !list.some(r => r.key === key))
++      list.push({
++        key,
++        name: p.model,
++        model: p.model,
++        provider: p.provider,
++        status: 'unknown',
++        selected: false,
++        lines: []
++      })
++  const shown = list.filter(
++    r =>
++      mode(r.key) !== 'hide' &&
++      (mode(r.key) === 'pin' ||
++        r.selected ||
++        !['idle', 'unloaded', 'available', 'sleep', 'unknown'].includes(r.status) ||
++        r.lines.some(l => !l.local))
++  )
++  const people = shown.filter(r => defaults.includes(r.key)),
++    others = shown
++      .filter(r => !defaults.includes(r.key))
++      .sort((a, b) => Number(mode(b.key) === 'pin') - Number(mode(a.key) === 'pin'))
++  const active = list.find(r => r.key === open)
++  const label = (s: Signal) => labels[s.status] || s.status
++  const time = (s: Signal) => (s.start ? ` · ${Math.max(0, Math.floor((Date.now() - s.start) / 1000))} с` : '')
++  const options = (r: Item) => (
++    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
++      {[
++        ['pin', 'Закрепить'],
++        ['auto', 'Авто'],
++        ['hide', 'Скрыть']
++      ].map(([value, text]) => (
++        <button
++          key={value}
++          aria-pressed={mode(r.key) === value}
++          onClick={() => set(r, value)}
++          style={{
++            padding: '2px 6px',
++            borderRadius: 5,
++            fontSize: 11,
++            background: mode(r.key) === value ? 'var(--dt-foreground)' : 'transparent',
++            color: mode(r.key) === value ? 'var(--dt-background)' : 'inherit',
++            border: '1px solid var(--dt-border)'
++          }}
++        >
++          {text}
++        </button>
++      ))}
++    </div>
++  )
++  const cell = (r: Item) => {
++    const color = tone(r.status)
++    const meta = [r.provider, r.gpu].filter(Boolean).join(' · ')
++    return <button type="button" key={r.key} data-pulse-card={r.name}
++      title={[r.model,meta,label(r)].filter(Boolean).join(' · ')} aria-expanded={r.key === open}
++      onClick={() => {setManage(false); select(r.key === open ? '' : r.key)}}
++      className="flex w-full min-w-0 items-center text-left hover:brightness-95 focus-visible:ring-2"
++      style={{gap:12,padding:'9px 10px',minHeight:59,borderRadius:'var(--portal-sidebar-agent-radius,11px)',
++        border:'1px solid color-mix(in srgb, var(--portal-raw-blue,#0000f2) 47%, var(--dt-card))', background:'var(--dt-card)',boxShadow:'var(--portal-sidebar-agent-shadow)'}}>
++      <span aria-hidden className={['working','running','tool','loading'].includes(r.status)?'motion-safe:animate-pulse':''} style={{display:'grid',placeItems:'center',flexShrink:0,width:32,height:32,borderRadius:'50%',fontSize:14,fontWeight:600,background:color,color:color.startsWith('var')?'var(--dt-background)':['#e59b29','#dca23e'].includes(color)?'#1a1206':'#fff'}}>
++        {r.name.slice(0,1).toUpperCase()}
++      </span>
++      <span className="min-w-0 flex-1">
++        <span className="block truncate" style={{fontSize:14,fontWeight:600,lineHeight:'20px'}}>{r.name}</span>
++        <span className="block text-muted-foreground" style={{fontSize:12,lineHeight:'17px'}}>{label(r)}{time(r)}</span>
++        {meta && !defaults.includes(r.key) && <span className="block truncate text-muted-foreground" style={{fontSize:11}}>{meta}</span>}
++      </span>
++    </button>
++  }
++  return (
++    <section
++      aria-label="Активность моделей"
++      data-team-pulse="3"
++      className="shrink-0 text-foreground"
++      style={{ alignSelf:'stretch', minWidth:0, minHeight:0, maxHeight:`min(45%, ${height}px)`, overflowY: 'auto', fontSize: 12 }}
++    >
++      <div
++        style={{
++          display: 'flex',
++          alignItems: 'center',
++          gap: 8,
++          position: 'sticky',
++          top: 0,
++          zIndex: 1,
++          background: 'var(--portal-sidebar-background,var(--dt-card))'
++        }}
++      >
++        <div style={{ flex: 1 }}>
++          {' '}
++          <div
++            role="separator"
++            aria-label="Высота индикатора"
++            aria-orientation="horizontal"
++            aria-valuenow={height}
++            aria-valuemin={94}
++            aria-valuemax={800}
++            tabIndex={0}
++            style={{ height: 9, cursor: 'ns-resize', touchAction: 'none', display: 'grid', placeItems: 'center' }}
++            onDoubleClick={() => resize(230)}
++            onKeyDown={e => {
++              if (['ArrowUp', 'ArrowDown'].includes(e.key)) {
++                e.preventDefault()
++                resize(height + (e.key === 'ArrowUp' ? 6 : -6))
++              }
++            }}
++            onPointerDown={e => {
++              e.currentTarget.setPointerCapture(e.pointerId)
++              e.currentTarget.dataset.origin = String(height + e.clientY)
++            }}
++            onPointerMove={e => {
++              if (e.currentTarget.hasPointerCapture(e.pointerId))
++                resize(Number(e.currentTarget.dataset.origin) - e.clientY)
++            }}
++          >
++            <span
++              style={{ width: 38, height: 3, borderRadius: 4, background: 'var(--dt-muted-foreground)', opacity: 0.46 }}
++            />
++          </div>
++        </div>
++        <button
++          style={{ padding: '3px 6px' }}
++          aria-expanded={manage}
++          aria-label="Управление моделями"
++          onClick={() => {
++            select('')
++            setManage(!manage)
++          }}
++        >
++          {manage ? 'Готово' : 'Модели · ' + list.length + ' ☰'}
++        </button>
++      </div>
++      {manage && (
++        <div className="bg-card rounded-lg border p-2" style={{ maxHeight: 255, overflowY: 'auto' }}>
++          <div className="text-muted-foreground">
++            Авто — выбранные, загруженные и активные. Стрелка → означает назначение в настройках.
++          </div>
++          {list.map(r => (
++            <div
++              key={r.key}
++              style={{ padding: '6px 0', borderTop: '1px solid var(--dt-border)', overflowWrap: 'anywhere' }}
++            >
++              <strong>{r.name}</strong>
++              <div style={{ marginBottom: 4 }}>{[r.provider, r.gpu, label(r)].filter(Boolean).join(' · ')}</div>
++              {options(r)}
++            </div>
++          ))}
++        </div>
++      )}
++      {active && (
++        <div
++          className="bg-card rounded-lg border p-2"
++          style={{ overflowWrap: 'anywhere', maxHeight: 165, overflowY: 'auto' }}
++        >
++          <button aria-label="Закрыть сведения" style={{ float: 'right', padding: '0 6px' }} onClick={() => select('')}>
++            ×
++          </button>
++          <strong>{active.model}</strong>
++          {active.lines.map((s, i) => (
++            <div key={i}>
++              {label(s)}
++              {s.detail ? ' · ' + s.detail : ''}
++              {time(s)}
++            </div>
++          ))}
++          {!active.lines.length && <div>{label(active)}</div>}
++          {options(active)}
++        </div>
++      )}
++      {shown.length > 0 && <div style={{display:'flex',flexDirection:'column',gap:7,padding:'3px 2px'}}>{[...people,...others].map(cell)}</div>}
++    </section>
++  )
++}
+diff --git a/apps/desktop/src/app/contrib/wiring.tsx b/apps/desktop/src/app/contrib/wiring.tsx
+index b2a8827d8c..91b95d4493 100644
+--- a/apps/desktop/src/app/contrib/wiring.tsx
++++ b/apps/desktop/src/app/contrib/wiring.tsx
+@@ -101,7 +101,6 @@ import { useHudHandoff } from '../hud/handoff'
+ import { ModelPickerOverlay } from '../model-picker-overlay'
+ import { ModelVisibilityOverlay } from '../model-visibility-overlay'
+ import {
+-  mainChatOccupied,
+   openSession,
+   openSessionFromPicker,
+   type OpenSessionNavigate,
+@@ -707,16 +706,16 @@ export function ContribWiring({ children }: { children: ReactNode }) {
+   // workspace; an explicit worktree path also drills the sidebar into that
+   // project so the new lane is visible.
+   //
+-  // `openTab` is the sidebar "+" behavior: once a chat is loaded, stack a new
+-  // tab instead of replacing it (see mainChatOccupied). The composer's
+-  // "branch off into a new worktree" flow keeps the fresh-draft path — it
+-  // prefills the MAIN composer right after, so it has to own that surface.
++  // The sidebar "+" appends a tab — a new session never replaces a loaded
++  // chat's tab, empty or not. The composer's "branch off into a new worktree"
++  // flow keeps the fresh-draft path — it prefills the MAIN composer right
++  // after, so it has to own that surface.
+   const startSessionInWorkspace = useCallback(
+     (path: null | string, options?: { openTab?: boolean; owner?: AgentProfileRoute }) => {
+       const owner = options?.owner
+       setWorkspaceScope('sessions')
+ 
+-      if (options?.openTab && mainChatOccupied(activeSessionIdRef.current, $selectedStoredSessionId.get())) {
++      if (options?.openTab) {
+         void openNewSessionTile('center', {
+           cwd: path,
+           listed: false,
+@@ -1083,7 +1082,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
+     archiveSelectedSession,
+     openNewSessionTab,
+     requestGateway,
+-    startFreshSession: startFreshSessionDraft,
++    startFreshSession: openNewSessionTab,
+     toggleCommandCenter,
+     toggleSelectedPin
+   })
+@@ -1153,7 +1152,19 @@ export function ContribWiring({ children }: { children: ReactNode }) {
+       setCronFocusJobId(jobId)
+       navigate(CRON_ROUTE)
+     },
+-    onNavigate: selectSidebarItem,
++    onNavigate: item => {
++      // The sidebar's New session button APPENDS a tab at the end of the
++      // strip and activates it — it never replaces the tab (or a draft) that
++      // is already open.
++      if (item.action === 'new-session') {
++        setWorkspaceScope('sessions')
++        openNewSessionTab()
++
++        return
++      }
++
++      selectSidebarItem(item)
++    },
+     onNewSessionInWorkspace: (path, owner) => startSessionInWorkspace(path, { openTab: true, owner }),
+     onNewSessionSplit: (dir, opts) =>
+       // A CENTER drop or occupied-main "+" stacks a fresh TAB: the tab-strip
+@@ -1169,10 +1180,15 @@ export function ContribWiring({ children }: { children: ReactNode }) {
+     onReload: reloadFromMessage,
+     onRemoveAttachment: id => void composer.removeAttachment(id),
+     onRestoreToMessage: restoreToMessage,
+-    // Already on screen (open tile, or the main session)? Jump to its tab;
+-    // otherwise load it into main. Same owner-aware door every other session
+-    // link uses (openStoredSession).
+-    onResumeSession: openStoredSession,
++    // A plain sidebar click opens the chat in a TAB: already on screen (open
++    // tile, or the main session)? Jump to its tab without moving it; otherwise
++    // append a new tab at the end of the strip. Never replaces another tab.
++    onResumeSession: (sessionId, session) => {
++      openSession(sessionId, navigate, 'tab', {
++        ownerRoute: sessionOwnerRouteFromRow(session),
++        workspaceMode: 'sessions'
++      })
++    },
+     onRetryResume: sessionId => retryManualRouteResume(resumeSession, sessionId),
+     onSteer: steerPrompt,
+     onStartVoiceChat: said => createBackendSessionForSend(said, { voiceChat: said }),
+diff --git a/apps/desktop/src/app/session/hooks/use-model-controls.ts b/apps/desktop/src/app/session/hooks/use-model-controls.ts
+index dba44c5bc6..4cb0bc2174 100644
+--- a/apps/desktop/src/app/session/hooks/use-model-controls.ts
++++ b/apps/desktop/src/app/session/hooks/use-model-controls.ts
+@@ -55,6 +55,20 @@ import {
+ } from './model-pick-ledger'
+ import { monotonicRevision } from './use-message-stream/utils'
+ 
++let pinnedModelAccount = ''
++
++/** The next model pick uses this pooled login. Empty clears it. */
++export function pinNextModelAccount(accountId: string) {
++  pinnedModelAccount = accountId
++}
++
++function takePinnedModelAccount() {
++  const accountId = pinnedModelAccount
++  pinnedModelAccount = ''
++
++  return accountId
++}
++
+ interface ModelControlsOptions {
+   cacheOwnerConnectionId?: string
+   cacheProfile?: string
+@@ -441,6 +455,7 @@ export function useModelControls({
+   // busy primary turn.
+   const selectModel = useCallback(
+     async (selection: ModelSelection): Promise<boolean> => {
++      const pinnedAccount = takePinnedModelAccount()
+       const primaryRuntimeId = $activeSessionId.get()
+       const liveSessionId = 'sessionId' in selection ? (selection.sessionId ?? null) : primaryRuntimeId
+       const touchesPrimary = !liveSessionId || liveSessionId === primaryRuntimeId
+@@ -663,7 +678,7 @@ export function useModelControls({
+         requestGateway<ModelSwitchResponse>('config.set', {
+           session_id: liveSessionId,
+           key: 'model',
+-          value: `${selection.model} --provider ${selection.provider}${scope}`,
++          value: `${selection.model} --provider ${selection.provider}${pinnedAccount ? ` --account ${pinnedAccount}` : ''}${scope}`,
+           ...(confirmExpensiveModel ? { confirm_expensive_model: true } : {})
+         })
+ 
+diff --git a/apps/desktop/src/app/settings/providers-settings.tsx b/apps/desktop/src/app/settings/providers-settings.tsx
+index 91c9a7c94e..c6819d8640 100644
+--- a/apps/desktop/src/app/settings/providers-settings.tsx
++++ b/apps/desktop/src/app/settings/providers-settings.tsx
+@@ -707,6 +707,18 @@ function ConnectedProviderRow({
+         <div className={cn(!redesign && 'px-3')}>
+           <CliLoginAccounts profile={profile} provider={provider} />
+         </div>
++      ) : ['openai-codex', 'xai-oauth', 'nous', 'minimax-oauth', 'anthropic', 'qwen-oauth'].includes(provider.id) ? (
++        <div className={cn(!redesign && 'px-3 pb-2')}>
++          <Button
++            data-slot="connect-another-account"
++            onClick={() => startManualProviderOAuth(provider.id, profile, 'new')}
++            size="sm"
++            type="button"
++            variant="ghost"
++          >
++            {copy.connectOneMore}
++          </Button>
++        </div>
+       ) : null}
+     </div>
+   )
+diff --git a/apps/desktop/src/app/shell/model-catalog-menu.tsx b/apps/desktop/src/app/shell/model-catalog-menu.tsx
+index 7e65e4af91..792428f257 100644
+--- a/apps/desktop/src/app/shell/model-catalog-menu.tsx
++++ b/apps/desktop/src/app/shell/model-catalog-menu.tsx
+@@ -24,6 +24,7 @@ import {
+ } from 'react'
+ 
+ import { PlanLimitLine, UsageBasisLine, UsageMultiplierChip } from '@/components/model-picker'
++import { pinNextModelAccount } from '@/app/session/hooks/use-model-controls'
+ import { ProviderStatusChip } from '@/components/provider-status-chip'
+ import { PersistentUsageHeading } from '@/components/provider-usage-heading'
+ import { Badge } from '@/components/ui/badge'
+@@ -245,6 +246,14 @@ interface ProviderGroup {
+   provider: ModelOptionProvider
+ }
+ 
++function accountIdOf(provider: ModelOptionProvider): string {
++  return typeof provider.accountId === 'string' ? provider.accountId : ''
++}
++
++function familyRowKey(provider: ModelOptionProvider, familyId: string): string {
++  return `${provider.slug}:${accountIdOf(provider)}:${familyId}`
++}
++
+ function queryErrorMessage(error: unknown): null | string {
+   return error ? (error instanceof Error ? error.message : String(error)) : null
+ }
+@@ -494,7 +503,15 @@ export function ModelCatalogMenu({
+ 
+   const selectFamily = useSelectModelFamily({ controller, defaultEffort, recordRecent: portal, trackSelection })
+ 
++  const selectPinnedFamily = (family: ModelFamily, provider: ModelOptionProvider) => {
++    pinNextModelAccount(accountIdOf(provider))
++
++    return selectFamily(family, provider)
++  }
++
+   const selectCustom = async (slug: string, provider: ModelOptionProvider) => {
++    pinNextModelAccount(accountIdOf(provider))
++
+     if (!(await selectFamily({ fastId: null, id: slug }, provider))) {
+       return
+     }
+@@ -514,16 +531,16 @@ export function ModelCatalogMenu({
+     () => [
+       ...favoriteRows.map(({ family, provider }): KbRow => ({
+         family,
+-        key: `${provider.slug}:${family.id}`,
++        key: familyRowKey(provider, family.id),
+         kind: 'family',
+         provider
+       })),
+       ...groups.flatMap(group =>
+-        collapsedProviders.includes(group.provider.slug) && !search
++        collapsedProviders.includes(`${group.provider.slug}:${accountIdOf(group.provider)}`) && !search
+           ? []
+           : group.families.map((family): KbRow => ({
+               family,
+-              key: `${group.provider.slug}:${family.id}`,
++              key: familyRowKey(group.provider, family.id),
+               kind: 'family',
+               provider: group.provider
+             }))
+@@ -581,8 +598,9 @@ export function ModelCatalogMenu({
+       return
+     }
+ 
+-    if (!rowIsCurrent(row)) {
+-      void selectFamily(row.family, row.provider)
++    // The current model/provider does not identify a pooled login.
++    if (!rowIsCurrent(row) || accountIdOf(row.provider)) {
++      void selectPinnedFamily(row.family, row.provider)
+     }
+ 
+     closeMenu()
+@@ -794,7 +812,7 @@ export function ModelCatalogMenu({
+             <DropdownMenuGroup className="py-0.5">
+               <DropdownMenuLabel className={catalogGroupLabel} data-model-picker-heading="true">{copy.favorites}</DropdownMenuLabel>
+               {favoriteRows.map(({ family, provider }, index) => (
+-                <Fragment key={`${provider.slug}:${family.id}`}>
++                <Fragment key={familyRowKey(provider, family.id)}>
+                   {favoritesSpanProviders && favoriteRows[index - 1]?.provider.slug !== provider.slug ? (
+                     <DropdownMenuLabel className={favoriteProviderLabel} data-model-picker-heading="subheading">
+                       {providerDisplayName(provider.name)}
+@@ -806,9 +824,9 @@ export function ModelCatalogMenu({
+                     defaultEffort={defaultEffort}
+                     family={family}
+                     favorite
+-                    kbProps={kbRowProps(`${provider.slug}:${family.id}`)}
++                    kbProps={kbRowProps(familyRowKey(provider, family.id))}
+                     loadingModels={loadingModels}
+-                    onSelect={selectFamily}
++                    onSelect={selectPinnedFamily}
+                     onSubOpenChange={handleSubOpenChange}
+                     provider={provider}
+                     search={search}
+@@ -819,16 +837,17 @@ export function ModelCatalogMenu({
+           ) : null}
+           {groups.map(group => {
+             const slug = group.provider.slug
++            const collapseKey = `${slug}:${accountIdOf(group.provider)}`
+ 
+             // Collapsed when the user stored it (and not while searching, which
+             // spans every model regardless of collapse state).
+-            const collapsed = collapsedProviders.includes(slug) && !search
++            const collapsed = collapsedProviders.includes(collapseKey) && !search
+ 
+             return (
+-              <DropdownMenuGroup className="py-0.5" key={slug}>
++              <DropdownMenuGroup className="py-0.5" key={collapseKey}>
+                 <CatalogGroupHeading
+                   collapsed={collapsed}
+-                  onToggle={() => toggleCollapsedProvider(slug)}
++                  onToggle={() => toggleCollapsedProvider(collapseKey)}
+                   provider={group.provider}
+                   search={search}
+                 />
+@@ -839,7 +858,7 @@ export function ModelCatalogMenu({
+                 {!collapsed && !search ? <GroupUsageBasis group={group} /> : null}
+                 {!collapsed &&
+                   group.families.map((family, familyIdx) => (
+-                    <Fragment key={`${group.provider.slug}:${family.id}`}>
++                    <Fragment key={familyRowKey(group.provider, family.id)}>
+                       {!search && sectionTitle(group, familyIdx, copyPicker) ? (
+                         <DropdownMenuLabel className="px-2 pb-0.5 pt-1.5 text-[0.6rem] font-medium uppercase tracking-wide text-(--ui-text-tertiary)" data-model-picker-heading="true">
+                           {sectionTitle(group, familyIdx, copyPicker)}
+@@ -851,9 +870,9 @@ export function ModelCatalogMenu({
+                         defaultEffort={defaultEffort}
+                         family={family}
+                         favorite={favoriteSet.has(favoriteModelKey(group.provider.slug, family.id))}
+-                        kbProps={kbRowProps(`${group.provider.slug}:${family.id}`)}
++                        kbProps={kbRowProps(familyRowKey(group.provider, family.id))}
+                         loadingModels={loadingModels}
+-                        onSelect={selectFamily}
++                        onSelect={selectPinnedFamily}
+                         onSubOpenChange={handleSubOpenChange}
+                         provider={group.provider}
+                         search={search}
+@@ -1118,7 +1137,7 @@ function ModelFamilyRow({
+   // that submenu — without it the row's effort badge reads as a fixed
+   // model+effort combo rather than an editable setting (#86966).
+   const activate = () => {
+-    if (!isCurrent) {
++    if (!isCurrent || accountIdOf(provider)) {
+       void onSelect(family, provider)
+     }
+ 
+@@ -1450,7 +1469,23 @@ function groupModels(
+     )
+ 
+     if (families.length > 0) {
+-      groups.push({ families, provider })
++      const accounts = (provider.usage?.accounts ?? []).filter(account => account.id)
++
++      const isCodex = provider.slug === 'openai-codex'
++      if (accounts.length < 2) {
++        const label = accounts[0]?.label?.trim()
++        groups.push({ families, provider: isCodex ? { ...provider, name: label ? `GPT · ${label}` : 'GPT' } : provider })
++      } else {
++        const name = isCodex ? 'GPT' : provider.name
++        accounts.forEach((account, index) => {
++          const label = account.label?.trim() || String(index + 1)
++
++          groups.push({
++            families,
++            provider: { ...provider, accountId: account.id, name: `${name} · ${label}` }
++          })
++        })
++      }
+     }
+   }
+ 
+diff --git a/apps/desktop/src/i18n/ar_settings.ts b/apps/desktop/src/i18n/ar_settings.ts
+index 3602ec37c9..769d90907d 100644
+--- a/apps/desktop/src/i18n/ar_settings.ts
++++ b/apps/desktop/src/i18n/ar_settings.ts
+@@ -1093,6 +1093,7 @@ export const arSettings = {
+       connected: 'متصل',
+       collapse: 'طي',
+       connectAnother: 'ربط مزود آخر',
++      connectOneMore: 'ربط حساب آخر',
+       otherProviders: 'مزودون آخرون',
+       disconnect: 'قطع الاتصال',
+       disconnectInTerminal: 'قطع الاتصال (يشغّل أمر الإزالة في الطرفية)',
+diff --git a/apps/desktop/src/i18n/de.ts b/apps/desktop/src/i18n/de.ts
+index 3e63e46982..e92558291c 100644
+--- a/apps/desktop/src/i18n/de.ts
++++ b/apps/desktop/src/i18n/de.ts
+@@ -2397,6 +2397,7 @@ export const deOverrides = {
+       connected: 'Verbunden',
+       collapse: 'Einklappen',
+       connectAnother: 'Weiteren Provider verbinden',
++      connectOneMore: 'Weiteres Konto verbinden',
+       otherProviders: 'Weitere Provider',
+       disconnect: 'Trennen',
+       disconnectInTerminal: 'Trennen (führt den Entfernungsbefehl im Terminal aus)',
+diff --git a/apps/desktop/src/i18n/en.ts b/apps/desktop/src/i18n/en.ts
+index 54dca17127..dfe2e7cb9d 100644
+--- a/apps/desktop/src/i18n/en.ts
++++ b/apps/desktop/src/i18n/en.ts
+@@ -1955,6 +1955,7 @@ export const en: Translations = {
+       connected: 'Connected',
+       collapse: 'Collapse',
+       connectAnother: 'Connect another provider',
++      connectOneMore: 'Connect another account',
+       otherProviders: 'Other providers',
+       disconnect: 'Disconnect',
+       disconnectInTerminal: 'Disconnect (runs the removal command in the terminal)',
+diff --git a/apps/desktop/src/i18n/es.ts b/apps/desktop/src/i18n/es.ts
+index db5063fee7..1ec0e8b8bb 100644
+--- a/apps/desktop/src/i18n/es.ts
++++ b/apps/desktop/src/i18n/es.ts
+@@ -2386,6 +2386,7 @@ export const esOverrides = {
+       connected: 'Conectado',
+       collapse: 'Contraer',
+       connectAnother: 'Conectar otro proveedor',
++      connectOneMore: 'Conectar otra cuenta',
+       otherProviders: 'Otros proveedores',
+       disconnect: 'Desconectar',
+       disconnectInTerminal: 'Desconectar (ejecuta el comando de eliminación en el terminal)',
+diff --git a/apps/desktop/src/i18n/fr.ts b/apps/desktop/src/i18n/fr.ts
+index 5dc102b093..38e3cd3c18 100644
+--- a/apps/desktop/src/i18n/fr.ts
++++ b/apps/desktop/src/i18n/fr.ts
+@@ -2401,6 +2401,7 @@ export const frOverrides = {
+       connected: 'Connecté',
+       collapse: 'Réduire',
+       connectAnother: 'Connecter un autre fournisseur',
++      connectOneMore: 'Connecter un autre compte',
+       otherProviders: 'Autres fournisseurs',
+       disconnect: 'Déconnecter',
+       disconnectInTerminal: 'Déconnecter (exécute la commande de suppression dans le terminal)',
+diff --git a/apps/desktop/src/i18n/ja.ts b/apps/desktop/src/i18n/ja.ts
+index 1e8e3187fc..1dc7e274ad 100644
+--- a/apps/desktop/src/i18n/ja.ts
++++ b/apps/desktop/src/i18n/ja.ts
+@@ -1399,6 +1399,7 @@ export const jaOverrides = {
+       connected: '接続済み',
+       collapse: '折りたたむ',
+       connectAnother: '別のプロバイダーを接続',
++      connectOneMore: '別のアカウントを接続',
+       otherProviders: 'その他のプロバイダー',
+       removeConfirm: provider => `${provider} を削除しますか？`,
+       removeKeyManaged: provider => `${provider} は API キーで設定されています。API Keys から削除してください。`,
+diff --git a/apps/desktop/src/i18n/ru.ts b/apps/desktop/src/i18n/ru.ts
+index 02b4f34f0e..ab56eaefaf 100644
+--- a/apps/desktop/src/i18n/ru.ts
++++ b/apps/desktop/src/i18n/ru.ts
+@@ -1461,6 +1461,7 @@ export const ruOverrides = {
+       connected: 'Подключено',
+       collapse: 'Свернуть',
+       connectAnother: 'Подключить другой провайдер',
++      connectOneMore: 'Подключить ещё одного',
+       otherProviders: 'Другие провайдеры',
+       disconnect: 'Отключить',
+       disconnectInTerminal: 'Отключить (выполнит команду удаления в терминале)',
+diff --git a/apps/desktop/src/i18n/types.ts b/apps/desktop/src/i18n/types.ts
+index 362f2299c4..b522afecad 100644
+--- a/apps/desktop/src/i18n/types.ts
++++ b/apps/desktop/src/i18n/types.ts
+@@ -1781,6 +1781,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
+       connected: string
+       collapse: string
+       connectAnother: string
++      connectOneMore: string
+       otherProviders: string
+       disconnect: string
+       disconnectInTerminal: string
+diff --git a/apps/desktop/src/i18n/zh-hant_settings.ts b/apps/desktop/src/i18n/zh-hant_settings.ts
+index 711c6c3866..02451abcd5 100644
+--- a/apps/desktop/src/i18n/zh-hant_settings.ts
++++ b/apps/desktop/src/i18n/zh-hant_settings.ts
+@@ -1674,6 +1674,7 @@ export const zhHantSettings = {
+       connected: '已連線',
+       collapse: '收合',
+       connectAnother: '連結其他提供方',
++      connectOneMore: '再連結一個帳號',
+       otherProviders: '其他提供方',
+       removeConfirm: provider => `移除 ${provider}？`,
+       removeKeyManaged: provider => `${provider} 由 API 金鑰設定。請從 API Keys 中移除。`,
+diff --git a/apps/desktop/src/i18n/zh.ts b/apps/desktop/src/i18n/zh.ts
+index da25522de9..410692ae5c 100644
+--- a/apps/desktop/src/i18n/zh.ts
++++ b/apps/desktop/src/i18n/zh.ts
+@@ -2018,6 +2018,7 @@ export const zhOverrides = {
+       connected: '已连接',
+       collapse: '收起',
+       connectAnother: '连接其他提供方',
++      connectOneMore: '再连接一个账号',
+       otherProviders: '其他提供方',
+       disconnect: '断开连接',
+       disconnectInTerminal: '断开连接（在终端中运行移除命令）',
+diff --git a/apps/desktop/src/store/onboarding.ts b/apps/desktop/src/store/onboarding.ts
+index 8166f0d2d5..e6de81ba04 100644
+--- a/apps/desktop/src/store/onboarding.ts
++++ b/apps/desktop/src/store/onboarding.ts
+@@ -1099,7 +1099,7 @@ export async function startProviderOAuth(provider: OAuthProvider, ctx: Onboardin
+   const account = attempt?.phase === 'requested' && attempt.provider === provider.id ? attempt.account : null
+   endCliAttempt()
+ 
+-  if (provider.flow === 'external') {
++  if (provider.flow === 'external' && account !== 'new') {
+     // Its CLI is not installed where Hermes runs: stop at the pick with the install sentence, nothing saved.
+     if (provider.cli_missing) {
+       setFlow({ status: 'error', provider, message: provider.cli_missing })
+@@ -1121,7 +1121,7 @@ export async function startProviderOAuth(provider: OAuthProvider, ctx: Onboardin
+   setFlow({ status: 'starting', provider })
+ 
+   try {
+-    const start = await startOAuthLogin(provider.id, ctx.scope)
++    const start = await startOAuthLogin(provider.id, ctx.scope, account === 'new' ? 'new' : undefined)
+ 
+     if (generation !== flowGeneration) {
+       void cancelOAuthSession(start.session_id, ctx.scope).catch(() => undefined)
+diff --git a/hermes_cli/anon_sign_in.py b/hermes_cli/anon_sign_in.py
+index 2d4b69b9c7..27b5a1e72b 100644
+--- a/hermes_cli/anon_sign_in.py
++++ b/hermes_cli/anon_sign_in.py
+@@ -284,6 +284,7 @@ def run_sign_in(
+     persist_guard: Optional[Callable[[], ContextManager[bool]]] = None,
+     scope: Optional[Callable[[], ContextManager[Any]]] = None,
+     client_factory: Optional[Callable[[float, Any], ContextManager[httpx.Client]]] = None,
++    on_account: Optional[Callable[[dict], None]] = None,
+ ) -> Iterator[SignInState]:
+     """Sign in with a Nous account: the plain device-code login. Yields :class:`SignInState`s.
+ 
+@@ -374,7 +375,10 @@ def run_sign_in(
+         with open_scope():
+             with guard() as may_persist:
+                 if may_persist:
+-                    _core.persist_nous_credentials(account_state)
++                    if on_account is not None:
++                        on_account(account_state)
++                    else:
++                        _core.persist_nous_credentials(account_state)
+             if may_persist:
+                 # The handoff runs once the surface's lock is released, never inside it.
+                 handoff = drain()
+diff --git a/hermes_cli/auth_commands.py b/hermes_cli/auth_commands.py
+index ef40783f5c..8ccff0beab 100644
+--- a/hermes_cli/auth_commands.py
++++ b/hermes_cli/auth_commands.py
+@@ -375,6 +375,52 @@ _OAUTH_ADD_SPECS: dict[str, _OAuthAddSpec] = {
+ }
+ 
+ 
++def append_oauth_account(provider: str, creds: dict) -> bool:
++    """Add one more pooled login. Leaves the first account and the active model alone."""
++    spec = _OAUTH_ADD_SPECS.get(provider)
++    if spec is None or not isinstance(creds, dict):
++        return False
++    try:
++        token = spec.token(creds)
++    except Exception:
++        return False
++    if not token:
++        return False
++    from agent.credential_pool import PooledCredential, label_from_token, load_pool
++
++    pool = load_pool(provider)
++    existing = list(pool.entries())
++    label = label_from_token(token, f"{provider}-oauth-{len(existing) + 1}")
++    entry = PooledCredential(
++        provider=provider, id=uuid.uuid4().hex[:6], label=label, auth_type=spec.auth_type, priority=0,
++        source=spec.source(creds) if callable(spec.source) else spec.source,
++        access_token=token, **spec.fields(creds, provider))
++    pool.add_entry(entry)
++    if provider == "openai-codex":
++        _warn_same_codex_account(token, existing)
++    return True
++
++
++def append_nous_account(state: dict) -> bool:
++    """Keep a second Nous login in the pool. Does not replace the signed-in singleton."""
++    if not isinstance(state, dict):
++        return False
++    token = str(state.get("access_token") or "").strip()
++    if not token:
++        return False
++    from agent.credential_pool import PooledCredential, label_from_token, load_pool
++
++    pool = load_pool("nous")
++    existing = list(pool.entries())
++    pool.add_entry(PooledCredential(
++        provider="nous", id=uuid.uuid4().hex[:6],
++        label=label_from_token(token, f"nous-oauth-{len(existing) + 1}"),
++        auth_type=AUTH_TYPE_OAUTH, priority=0, source="manual:nous_device",
++        access_token=token, refresh_token=state.get("refresh_token"),
++        base_url=state.get("inference_base_url")))
++    return True
++
++
+ def _ask(prompt: str, reader: Callable[[str], str] | None = None) -> str | None:
+     """Stripped answer from *reader* (default ``input``); None when the user hits EOF / Ctrl-C."""
+     try:
+diff --git a/hermes_cli/inventory.py b/hermes_cli/inventory.py
+index 64059fdaf9..44f7493c01 100644
+--- a/hermes_cli/inventory.py
++++ b/hermes_cli/inventory.py
+@@ -378,6 +378,38 @@ def _usage_fetch_mode(slug: str) -> str:
+     return account_usage_policy(slug)["fetch_mode"]
+ 
+ 
++def _account_row_label(entry) -> str:
++    """Name the picker shows: the email from the token, else a label the user can recognize."""
++    from agent.credential_pool import label_from_token
++
++    token = str(getattr(entry, "access_token", "") or "")
++    guessed = label_from_token(token, "") if token else ""
++    stored = str(getattr(entry, "label", "") or "").strip()
++    if "@" in guessed:
++        return guessed
++    if stored and stored not in {"", "device_code", "manual"} and "oauth-" not in stored:
++        return stored
++    return guessed or stored
++
++
++def pool_key_for_identity(provider: str, identity: str) -> str:
++    """Access token of the pooled login whose picker id is *identity*. Empty when it is gone."""
++    identity = str(identity or "").strip()
++    provider = str(provider or "").strip()
++    if not provider or not identity:
++        return ""
++    try:
++        from agent.account_usage_cache import _identity_id_for
++        from agent.credential_pool import load_pool
++
++        for entry in load_pool(provider).entries():
++            if _identity_id_for(provider, entry) == identity:
++                return str(getattr(entry, "runtime_api_key", None) or entry.access_token or "")
++    except Exception:
++        return ""
++    return ""
++
++
+ def _pool_usage_accounts(slug: str, wire_windows, account_resets_at,
+                          entry_requests: list[dict]) -> Optional[list[dict]]:
+     """Per-account usage rows for one pooled provider, or None when the pool cannot be read.
+@@ -436,7 +468,7 @@ def _pool_usage_accounts(slug: str, wire_windows, account_resets_at,
+         else:
+             state = "ready"
+         account_row = {
+-            "id": identity_id, "label": str(entry.label or ""), "windows": windows,
++            "id": identity_id, "label": _account_row_label(entry), "windows": windows,
+             "state": state, "resets_at": account_resets_at(snapshot, live_cooldown),
+         }
+         if dedupe_key in seen:
+diff --git a/hermes_cli/model_switch.py b/hermes_cli/model_switch.py
+index a9e813b444..572d088d15 100644
+--- a/hermes_cli/model_switch.py
++++ b/hermes_cli/model_switch.py
+@@ -468,12 +468,13 @@ class ModelFlagParseResult:
+     force_refresh: bool = False
+     is_session: bool = False
+     is_once: bool = False
++    account: str = ""
+ 
+ 
+ # --- Flag parsing
+ 
+ _BOOL_FLAGS = {"--global": "is_global", "--session": "is_session", "--refresh": "force_refresh", "--once": "is_once"}
+-_VALUE_FLAGS = {"--provider": "explicit_provider", "--reasoning": "reasoning_effort"}
++_VALUE_FLAGS = {"--provider": "explicit_provider", "--reasoning": "reasoning_effort", "--account": "account"}
+ 
+ 
+ def parse_model_flags_detailed(raw_args: str) -> ModelFlagParseResult:
+@@ -487,7 +488,7 @@ def parse_model_flags_detailed(raw_args: str) -> ModelFlagParseResult:
+     time) so a model pick and its effort travel as ONE request on every surface."""
+     # Telegram/iOS auto-convert ``--`` to an em/en dash: normalize a single Unicode dash before
+     # a flag keyword.
+-    raw_args = re.sub(r'[\u2012\u2013\u2014\u2015](provider|reasoning|global|session|refresh|once)', r'--\1', raw_args)
++    raw_args = re.sub(r'[\u2012\u2013\u2014\u2015](provider|reasoning|account|global|session|refresh|once)', r'--\1', raw_args)
+ 
+     # Hand-rolled: model IDs may contain colons/slashes and the historical parser did not
+     # require shell quoting.
+@@ -584,6 +585,7 @@ class ModelSwitchRequest:
+     is_global: bool = False
+     is_session: bool = False
+     is_once: bool = False
++    account: str = ""
+     force_refresh: bool = False
+     scope: str = "default"
+     errors: tuple = ()
+@@ -632,7 +634,7 @@ def parse_model_switch_args(raw: str) -> ModelSwitchRequest:
+     return ModelSwitchRequest(
+         raw=raw, target=parsed.model_input, scope=scope, errors=tuple(errors),
+         **{f: getattr(parsed, f)
+-           for f in ("explicit_provider", "reasoning_effort", "is_global", "is_session", "is_once", "force_refresh")})
++           for f in ("explicit_provider", "reasoning_effort", "is_global", "is_session", "is_once", "force_refresh", "account")})
+ 
+ 
+ def _effective_model_candidate(value: Any) -> str:
+diff --git a/hermes_cli/web_routers/oauth.py b/hermes_cli/web_routers/oauth.py
+index dc1ad2c0a6..06b9d5582d 100644
+--- a/hermes_cli/web_routers/oauth.py
++++ b/hermes_cli/web_routers/oauth.py
+@@ -288,8 +288,14 @@ def _codex_full_login_worker(session_id: str) -> None:
+         with _profile_scope(session_profile), _oauth_sessions_lock:
+             if _codex_cancelled(sess, session_id, " before token save"):
+                 return
+-            _save_codex_tokens(tokens, set_active=False)
+-            mark_provider_active_if_unset("openai-codex")
++            if sess.get("add_another"):
++                from hermes_cli.auth_commands import append_oauth_account
++
++                if not append_oauth_account("openai-codex", {"tokens": tokens}):
++                    raise RuntimeError("could not add the ChatGPT account")
++            else:
++                _save_codex_tokens(tokens, set_active=False)
++                mark_provider_active_if_unset("openai-codex")
+             sess["status"] = "approved"
+         _log.info("oauth/device: openai-codex login completed (session=%s)", session_id)
+     except Exception as e:
+@@ -437,6 +443,7 @@ async def _start_nous_device_code(profile: Optional[str]) -> dict[str, Any]:
+         # Config + auth store only, so the light contextvar scope -- never ``_profile_scope``,
+         # whose process-global lock would be held across the whole wait.
+         scope=lambda: _config_profile_scope(_oauth_profile_name(profile)),
++        on_account=_save_nous_account(sess),
+     )
+     try:
+         first = await _httpx_call(lambda _client: next(gen))
+@@ -824,6 +831,51 @@ async def disconnect_oauth_provider(
+ # Sessions are in-memory (single-process), expire after 15 min, GC'd on /start.
+ 
+ 
++def _save_nous_account(sess: dict[str, Any]):
++    """Append when the button asked for another account; otherwise keep the singleton login."""
++    def _save(state: dict) -> None:
++        if sess.get("add_another"):
++            from hermes_cli.auth_commands import append_nous_account
++            if not append_nous_account(state):
++                raise RuntimeError("could not add the Nous account")
++            return
++        from hermes_cli import anon_auth
++        anon_auth.persist_nous_credentials(state)
++    return _save
++
++
++async def _start_anthropic_add(profile: Optional[str]) -> dict[str, Any]:
++    """Open Claude's browser login and wait for the pasted code. Adds a pool row, does not replace one."""
++    from agent.anthropic_credentials import begin_hermes_oauth_login
++
++    started = await asyncio.to_thread(begin_hermes_oauth_login)
++    sid, sess = _new_oauth_session("anthropic", "pkce", profile=profile)
++    sess["add_another"] = True
++    sess["_anthropic_verifier"] = started["verifier"]
++    sess["_anthropic_state"] = started["state"]
++    return {"session_id": sid, "flow": "pkce", "auth_url": started["auth_url"], "poll_interval": 0, "expires_in": 900}
++
++
++async def _finish_anthropic_add(sess: dict[str, Any], code: str) -> dict[str, Any]:
++    from agent.anthropic_credentials import finish_hermes_oauth_login
++    from hermes_cli.auth_commands import append_oauth_account
++
++    state = await asyncio.to_thread(
++        finish_hermes_oauth_login, code, verifier=sess["_anthropic_verifier"], expected_state=sess["_anthropic_state"])
++    if not state:
++        sess["status"] = "error"
++        sess["error_message"] = "Authorization code was rejected"
++        return {"ok": False, "status": "error", "session_id": sess["session_id"], "error_message": sess["error_message"]}
++    with _profile_scope(sess.get("profile")):
++        saved = append_oauth_account("anthropic", state)
++    if not saved:
++        sess["status"] = "error"
++        sess["error_message"] = "Authorization code was rejected"
++        return {"ok": False, "status": "error", "session_id": sess["session_id"], "error_message": sess["error_message"]}
++    sess["status"] = "approved"
++    return {"ok": True, "status": "approved", "session_id": sess["session_id"]}
++
++
+ def _validate_oauth_profile(profile: Optional[str]) -> Optional[str]:
+     """Validate the requested profile (404 via ``_resolve_profile_dir``) and return its name."""
+     profile_name = _oauth_profile_name(profile)
+@@ -846,6 +898,10 @@ async def start_oauth_login(
+     if catalog_entry is None:
+         raise HTTPException(status_code=400, detail=f"Unknown provider {provider_id}")
+     if catalog_entry["flow"] == "external":
++        if provider_id == "anthropic" and body and body.account == "new":
++            return await _start_anthropic_add(profile)
++        if provider_id == "qwen-oauth" and body and body.account == "new":
++            raise HTTPException(400, "Qwen closed this browser login. A second Qwen account cannot be added here.")
+         if not await scoped_to_thread(profile, lambda: oauth_cli_login.cli_login_profile(provider_id)):
+             raise HTTPException(400, f"{provider_id} uses an external CLI; run `{catalog_entry['cli_command']}` manually")
+         return await oauth_cli_login.start(provider_id, profile, body.account if body else None)
+@@ -865,6 +921,11 @@ async def start_oauth_login(
+         raise HTTPException(status_code=500, detail=str(e))
+     if flow is not None:
+         await asyncio.to_thread(_track_oauth_setup, flow, started["session_id"])
++    if body and body.account == "new":
++        with _oauth_sessions_lock:
++            marked = _oauth_sessions.get(started.get("session_id"))
++            if marked is not None:
++                marked["add_another"] = True
+     return started
+ 
+ 
+@@ -908,6 +969,10 @@ async def submit_oauth_code(
+         if sess["provider"] != provider_id or sess.get("profile") != requested_profile:
+             raise HTTPException(status_code=400, detail="OAuth session mismatch")
+         return oauth_cli_login.submit(sess, body.code)
++    if sess is not None and sess.get("_anthropic_verifier"):
++        if sess["provider"] != provider_id or sess.get("profile") != requested_profile:
++            raise HTTPException(status_code=400, detail="OAuth session mismatch")
++        return await _finish_anthropic_add(sess, body.code)
+     if await config_scoped_to_thread(requested_profile, lambda: oauth_pkce.pkce_login_profile(provider_id)) is None:
+         raise HTTPException(status_code=400, detail=f"submit not supported for {provider_id}")
+     with _oauth_sessions_lock:
+diff --git a/hermes_cli/web_routers/oauth_pkce.py b/hermes_cli/web_routers/oauth_pkce.py
+index 9090747242..7f971760e3 100644
+--- a/hermes_cli/web_routers/oauth_pkce.py
++++ b/hermes_cli/web_routers/oauth_pkce.py
+@@ -187,7 +187,13 @@ def finish(sess: dict[str, Any], tokens: dict[str, Any]) -> dict[str, Any]:
+     error: Optional[Exception] = None
+     try:
+         with _profile_scope(sess.get("profile")):
+-            meta = dict(on_complete(tokens) or {}) if callable(on_complete) else {}
++            if sess.get("add_another"):
++                from hermes_cli.auth_commands import append_oauth_account
++                if not append_oauth_account(str(sess.get("provider") or ""), tokens):
++                    raise RuntimeError("could not add another account")
++                meta = {}
++            else:
++                meta = dict(on_complete(tokens) or {}) if callable(on_complete) else {}
+             from hermes_cli.auth import mark_provider_active_if_unset
+ 
+             mark_provider_active_if_unset(sess["provider"])
+diff --git a/hermes_cli/web_server_oauth.py b/hermes_cli/web_server_oauth.py
+index ca307f0056..301a097e77 100644
+--- a/hermes_cli/web_server_oauth.py
++++ b/hermes_cli/web_server_oauth.py
+@@ -480,7 +480,12 @@ def _minimax_poller(session_id: str, sess: dict[str, Any]) -> None:
+             if sess.get("cancelled"):
+                 sess["status"] = "cancelled"
+                 return
+-            _minimax_save_auth_state(auth_state)
++            if sess.get("add_another"):
++                from hermes_cli.auth_commands import append_oauth_account
++                if not append_oauth_account("minimax-oauth", auth_state):
++                    raise RuntimeError("could not add the MiniMax account")
++            else:
++                _minimax_save_auth_state(auth_state)
+ 
+ 
+ @_oauth_poller("xai")
+@@ -511,18 +516,24 @@ def _xai_device_poller(session_id: str, sess: dict[str, Any]) -> None:
+         if sess.get("cancelled"):
+             sess["status"] = "cancelled"
+             return
+-        # set_active=False: persist without hijacking an existing active chat provider.
+-        _save_xai_oauth_tokens(
+-            tokens, discovery=discovery, auth_mode="oauth_device_code", set_active=False,
+-            last_refresh=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+-        )
+-        # Mirror `hermes auth add xai-oauth`: first credential may become active; never overwrite.
+-        mark_provider_active_if_unset("xai-oauth")
+-        # The singleton write is the source of truth (the pool load seeds it as the canonical
+-        # ``device_code`` entry). Do NOT add a parallel ``manual:dashboard_*`` pool entry — it
+-        # duplicates the single-use refresh token and triggers ``refresh_token_reused`` churn.
+-        # An interactive login is an explicit re-enable, so clear any prior suppression.
+-        unsuppress_credential_source("xai-oauth", "device_code")
++        if sess.get("add_another"):
++            from hermes_cli.auth_commands import append_oauth_account
++
++            creds = {"tokens": tokens, "last_refresh": datetime.now(UTC).isoformat().replace("+00:00", "Z")}
++            if not append_oauth_account("xai-oauth", creds):
++                raise RuntimeError("could not add the Grok account")
++        else:
++            # set_active=False: persist without hijacking an existing active chat provider.
++            _save_xai_oauth_tokens(
++                tokens, discovery=discovery, auth_mode="oauth_device_code", set_active=False,
++                last_refresh=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
++            )
++            # Mirror `hermes auth add xai-oauth`: first credential may become active; never overwrite.
++            mark_provider_active_if_unset("xai-oauth")
++            # The singleton write is the source of truth (the pool load seeds it as the canonical
++            # ``device_code`` entry). A second login is a separate manual entry, not a copy of this token.
++            # An interactive login is an explicit re-enable, so clear any prior suppression.
++            unsuppress_credential_source("xai-oauth", "device_code")
+ 
+ 
+ def _sleep_unless_cancelled(sess: dict[str, Any], seconds: float) -> bool:
+diff --git a/tui_gateway/agent_factory.py b/tui_gateway/agent_factory.py
+index 00981b42f8..3b2e1abea2 100644
+--- a/tui_gateway/agent_factory.py
++++ b/tui_gateway/agent_factory.py
+@@ -604,6 +604,7 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
+         primary_provider = requested_provider or (cfg_model.get("provider") if isinstance(cfg_model, dict) else None)
+         resolution.runtime["_fallback_notice"] = pre_agent_fallback_notice(
+             primary_provider, model, resolution.runtime.get("provider"), resolution.selected_model)
++        _apply_pinned_account(model_override, resolution.runtime)
+         return resolution.selected_model, resolution.runtime
+     from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
+     alias = str(requested_provider or "").strip().lower() in LLAMACPP_ALIASES
+@@ -618,9 +619,23 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
+     resolution.runtime.update({k: v for k, v in overrides.items() if v})
+     if any(overrides.values()):
+         _rederive_per_model_route(model, resolution.runtime)
++    _apply_pinned_account(model_override, resolution.runtime)
+     return model, resolution.runtime
+ 
+ 
++def _apply_pinned_account(model_override, runtime: dict) -> None:
++    """A picked login stays on that login. The stored key is replaced with the pool's current token."""
++    account = str(model_override.get("account") or "").strip() if isinstance(model_override, dict) else ""
++    if not account:
++        return
++    from hermes_cli.inventory import pool_key_for_identity
++
++    key = pool_key_for_identity(str(runtime.get("provider") or model_override.get("provider") or ""), account)
++    if key:
++        runtime["api_key"] = key
++    runtime["_pinned_account"] = account
++
++
+ def _rederive_per_model_route(model: str, runtime: dict) -> None:
+     """A row's persisted api_mode/base_url were written for whichever model the session last ran. Providers
+     that pick the wire per model (OpenCode Zen/Go, Nous, profiles with api_mode_for_model) must re-derive both from the target model,
+@@ -681,6 +696,7 @@ def _make_agent(
+     system_prompt = _startup_system_prompt(cfg, session_id or key)
+     model, runtime = _resolve_agent_model_runtime(model_override, provider_override)
+     fallback_notice = runtime.pop("_fallback_notice", None)
++    pinned_account = runtime.pop("_pinned_account", None)
+     _pr = _load_provider_routing()
+     platform = _resolve_agent_platform(platform_override)
+     ignore_rules = is_truthy_value(os.environ.get("HERMES_IGNORE_RULES"))
+@@ -725,6 +741,8 @@ def _make_agent(
+     if fallback_notice:
+         # Emitted once at the start of the next turn via _emit_pending_fallback_notice -> status_callback.
+         agent._pending_fallback_notice = fallback_notice
++    if pinned_account:
++        agent._pinned_account = pinned_account
+     return agent
+ 
+ 
+diff --git a/tui_gateway/model_switch.py b/tui_gateway/model_switch.py
+index 8e194b2031..d4bafdf322 100644
+--- a/tui_gateway/model_switch.py
++++ b/tui_gateway/model_switch.py
+@@ -317,6 +317,12 @@ def _apply_model_switch(
+         current_base_url=current_base_url, current_api_key=current_api_key, is_global=persist_global,
+         explicit_provider=explicit_provider, user_providers=user_provs,
+         custom_providers=custom_provs)
++    account = str(getattr(parsed_flags, "account", "") or "")
++    if result.success and account:
++        from hermes_cli.inventory import pool_key_for_identity
++        pinned_key = pool_key_for_identity(result.target_provider, account)
++        if pinned_key:
++            result.api_key = pinned_key
+     if not result.success:
+         raise ValueError(result.error_message or "model switch failed")
+     if persist_global:  # the exact plan, incl. conditional clears: still before any confirm or commit
+@@ -341,6 +347,8 @@ def _apply_model_switch(
+         if agent:
+             # Provenance must exist before this transaction persists the switched runtime.
+             _commit_agent_switch(sid, session, agent, result, current_model, restore_snapshot)
++            if account:
++                agent._pinned_account = account
+     except Exception:
+         if records_composer_override:
+             if had_composer_profile:
+@@ -354,7 +362,8 @@ def _apply_model_switch(
+     if pin_session_override and isinstance(session, dict) and not one_turn:
+         session["model_override"] = {
+             "model": result.new_model, "provider": result.target_provider,
+-            "base_url": result.base_url, "api_key": result.api_key, "api_mode": result.api_mode}
++            "base_url": result.base_url, "api_key": result.api_key, "api_mode": result.api_mode,
++            **({"account": account} if account else {})}
+     if persist_global:
+         from hermes_cli.model_switch import persist_model_selection
+         persist_model_selection(result)
+diff --git a/gateway/session_mutation_model.py b/gateway/session_mutation_model.py
+index 7f20d91634..8b0804651d 100644
+--- a/gateway/session_mutation_model.py
++++ b/gateway/session_mutation_model.py
+@@ -131,6 +131,12 @@ async def prepare_model(authority, live, payload, prepared):
+         frozen['model'].update(api_key=None, api_key_from=list(source))
+     elif 'api_key' not in frozen['model']:
+         frozen['model'].pop('api_key_from', None)
++    # The row's pooled login. Absent on a plain pick, so a later unpinned switch leaves the pool.
++    account = str(payload.get('account') or '').strip()
++    if account:
++        frozen['model']['pinned_account'] = account
++    else:
++        frozen['model'].pop('pinned_account', None)
+     # Creation identity (request_json) remains immutable; runtime selection lives in the policy.
+     policy = replace(old, model=result.new_model, config_json=json.dumps(frozen))
+     secrets = recover_config_secrets(authority, old) if old.config_secret_ref else {}
+diff --git a/gateway/session_policy.py b/gateway/session_policy.py
+index 355d2a88fc..333349541f 100644
+--- a/gateway/session_policy.py
++++ b/gateway/session_policy.py
+@@ -105,7 +105,7 @@ def unpin_reasoning(config, profile):
+ FOLLOW_AGENT_KEYS = ('reasoning_effort', 'reasoning_overrides', 'service_tier', 'disabled_toolsets', 'coding_context')
+ # What a pick (create-time ``model`` / committed ``/model``) owns of the ``model:`` block.
+ SELECTION_KEYS = ('default', 'provider', 'base_url', 'api_mode', 'selection_profile', 'api_key_from', 'key_env',
+-                  'api_key_env')
++                  'api_key_env', 'pinned_account')
+ BYPASS_FIELDS = ('safe_mode', 'ignore_user_config')
+ _ACTIVE_POLICY: ContextVar = ContextVar('local_session_policy', default=None)
+ _TURN_PROFILE: ContextVar = ContextVar('follow_profile_read', default=None)  # (policy, live) for a turn
+diff --git a/gateway/session_worker_construct.py b/gateway/session_worker_construct.py
+index 705089c763..a2be3e44be 100644
+--- a/gateway/session_worker_construct.py
++++ b/gateway/session_worker_construct.py
+@@ -162,6 +162,13 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
+     )
+     from hermes_cli.runtime_provider_custom import _resolve_named_custom_runtime
+     provider = (frozen.get('model') or {}).get('provider')
++    pin = str((frozen.get('model') or {}).get('pinned_account') or '').strip()
++    if pin:
++        from hermes_cli.inventory import pool_key_for_identity
++        # shortcut: explicit key does not rotate the pool, upgrade when a pinned login must fail over
++        pinned_key = pool_key_for_identity(str(provider or ''), pin)
++        if pinned_key:
++            key = pinned_key
+     launch_url = json.loads(policy.request_json).get('base_url')
+     if launch_url:
+         # The creation request is immutable identity, not the current selection: once a canonical
+diff --git a/persistence/authority/runtime.py b/persistence/authority/runtime.py
+index a74a4fe906..1bc7e69adc 100644
+--- a/persistence/authority/runtime.py
++++ b/persistence/authority/runtime.py
+@@ -134,14 +134,15 @@ class _Command:
+ 
+ @dataclass(frozen=True, slots=True)
+ class ModelPick(_Command):
+-    """``model``: a model (and provider, guard token, reasoning level picked with it)."""
++    """``model``: a model (and provider, guard token, reasoning level, pooled login picked with it)."""
+ 
+     model: str
+     provider: str | None = None
+     confirm: str | None = None
+     reasoning: str | None = None
++    account: str | None = None
+     operation: ClassVar[str] = "model"
+-    _keys: ClassVar[tuple[str, ...]] = ("model", "provider", "confirm", "reasoning")
++    _keys: ClassVar[tuple[str, ...]] = ("model", "provider", "confirm", "reasoning", "account")
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -357,7 +358,7 @@ def _editor_fingerprint(value: Any) -> str | None:
+ 
+ 
+ def _parse_model(operation: str, payload: dict[str, Any]) -> MutationCommand | None:
+-    if "model" in payload and not set(payload) - {"model", "provider", "confirm", "reasoning"} and all(isinstance(v, str) and v.strip() for v in payload.values()):
++    if "model" in payload and not set(payload) - {"model", "provider", "confirm", "reasoning", "account"} and all(isinstance(v, str) and v.strip() for v in payload.values()):
+         if "reasoning" not in payload or _reasoning_level(payload["reasoning"]):
+             return ModelPick(**payload)
+     return None
+diff --git a/tests/contracts/authority/test_mutation_commands_contract.py b/tests/contracts/authority/test_mutation_commands_contract.py
+index 094a4c3056..7d21e4f476 100644
+--- a/tests/contracts/authority/test_mutation_commands_contract.py
++++ b/tests/contracts/authority/test_mutation_commands_contract.py
+@@ -12,6 +12,7 @@ from persistence.conversation.sessions import NewSession
+ 
+ VALID = [
+     ("model", {"model": "gpt", "provider": "openai", "reasoning": "high"}, rt.ModelPick("gpt", provider="openai", reasoning="high")),
++    ("model", {"model": "gpt", "provider": "openai-codex", "account": "codex:a:b"}, rt.ModelPick("gpt", provider="openai-codex", account="codex:a:b")),
+     ("branch", {"title": "b", "through_message_id": 3, "mcp_servers": {"fingerprint": "f"}}, rt.Branch(title="b", through_message_id=3, mcp_servers_fingerprint="f")),
+     ("reasoning", {"effort": None}, rt.ReasoningPick(None)),
+     ("reasoning", {"effort": "XHigh"}, rt.ReasoningPick("XHigh")),
+diff --git a/tests/gateway/test_pinned_model_account.py b/tests/gateway/test_pinned_model_account.py
+new file mode 100644
+index 0000000000..d0a8e4ef14
+--- /dev/null
++++ b/tests/gateway/test_pinned_model_account.py
+@@ -0,0 +1,36 @@
++"""A model row's pooled login is the turn's explicit key, not the pool's first entry."""
++from types import SimpleNamespace
++
++
++def test_pinned_account_replaces_the_launch_key(monkeypatch):
++    from gateway.session_worker_construct import route_runtime
++
++    seen = {}
++
++    def resolve(**kwargs):
++        seen.update(kwargs)
++        return {'provider': 'openai-codex'}
++
++    monkeypatch.setattr('hermes_cli.runtime_provider.resolve_runtime_provider', resolve)
++    monkeypatch.setattr('hermes_cli.runtime_provider_custom._resolve_named_custom_runtime', lambda **_kwargs: None)
++    monkeypatch.setattr('hermes_cli.inventory.pool_key_for_identity', lambda provider, identity: 'tok-b' if (provider, identity) == ('openai-codex', 'codex:a:b') else '')
++
++    config = {'model': {'provider': 'openai-codex', 'pinned_account': 'codex:a:b'}}
++    route_runtime(SimpleNamespace(request_json='{}'), config, 'gpt', 'launch-key', fallback=False)
++    assert seen['explicit_api_key'] == 'tok-b'
++
++
++def test_a_missing_pin_keeps_the_launch_key(monkeypatch):
++    from gateway.session_worker_construct import route_runtime
++
++    seen = {}
++
++    def resolve(**kwargs):
++        seen.update(kwargs)
++        return {'provider': 'openai-codex'}
++
++    monkeypatch.setattr('hermes_cli.runtime_provider.resolve_runtime_provider', resolve)
++    monkeypatch.setattr('hermes_cli.runtime_provider_custom._resolve_named_custom_runtime', lambda **_kwargs: None)
++
++    route_runtime(SimpleNamespace(request_json='{}'), {'model': {'provider': 'openai-codex'}}, 'gpt', 'launch-key', fallback=False)
++    assert seen['explicit_api_key'] == 'launch-key'

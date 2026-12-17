@@ -1,0 +1,1148 @@
+diff --git a/apps/desktop/e2e/core/session-tab-append.spec.ts b/apps/desktop/e2e/core/session-tab-append.spec.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a09edf60d997db925d9681dd301844a3fa4b675
+--- /dev/null
++++ b/apps/desktop/e2e/core/session-tab-append.spec.ts
+@@ -0,0 +1,87 @@
++import * as path from 'node:path'
++
++import { _electron, expect, test } from '@playwright/test'
++
++import { coreAppEnv, createCoreSandbox, launchCoreApp, waitForInteractive, writeProviderHome } from './harness'
++import { startScriptedProvider } from './provider'
++
++test('ordinary new and saved sessions append and activate a tab without replacing drafts', async () => {
++  const provider = await startScriptedProvider()
++  const sandbox = createCoreSandbox('session-tab-append')
++  const prompt = 'U1-tabappend Save this conversation'
++  const reply = 'Saved conversation reply'
++  const draft = 'Keep this unsent draft'
++  provider.script('U1-tabappend', [{ text: [reply] }])
++  writeProviderHome(sandbox.hermesHome, provider.url)
++
++  const env = coreAppEnv(sandbox, {
++    HERMES_INSTALL_STATE_DIR: path.join(sandbox.root, 'install-state'),
++    HERMES_DISABLE_LAZY_INSTALLS: '1',
++    HERMES_DESKTOP_ISOLATED_BACKEND: '1'
++  })
++  const executablePath = process.env.HERMES_E2E_TAB_PACKAGE
++  const launch = async () => {
++    if (!executablePath) {
++      return launchCoreApp(env)
++    }
++
++    const app = await _electron.launch({ executablePath, env, args: ['--disable-gpu', '--no-sandbox'] })
++
++    return { app, page: await app.firstWindow() }
++  }
++  const { app, page } = await launch()
++  const newSession = page.locator('[data-tour="sidebar-nav-new-session"]')
++  const tabs = page.locator('[data-tree-tab="workspace"], [data-tree-tab^="session-tile:"]').filter({ visible: true })
++  const composer = page.locator(
++    '[data-composer-target]:not([data-pane-hidden] [data-composer-target]) [contenteditable="true"]'
++  ).last()
++  const order = () => tabs.evaluateAll(items => items.map(item => item.getAttribute('data-tree-tab')))
++
++  try {
++    await waitForInteractive(app, page)
++    const originalTabs = await order()
++
++    await newSession.click()
++    await expect(tabs).toHaveCount(originalTabs.length + 1)
++    await expect(tabs.last()).toHaveAttribute('aria-selected', 'true')
++    expect((await order()).slice(0, -1)).toEqual(originalTabs)
++    await composer.fill(prompt)
++    await composer.press('Enter')
++    await expect(page.getByText(reply, { exact: true }).filter({ visible: true })).toBeVisible()
++
++    await newSession.click()
++    await expect(tabs).toHaveCount(originalTabs.length + 2)
++    await expect(tabs.last()).toHaveAttribute('aria-selected', 'true')
++    await composer.fill(draft)
++    const draftTab = tabs.last()
++    const draftId = await draftTab.getAttribute('data-tree-tab')
++    const beforeThird = await order()
++
++    await newSession.click()
++    await expect(tabs).toHaveCount(originalTabs.length + 3)
++    await expect(tabs.last()).toHaveAttribute('aria-selected', 'true')
++    expect((await order()).slice(0, -1)).toEqual(beforeThird)
++
++    const row = page.locator('[data-slot="sidebar"] button').filter({ hasText: prompt }).first()
++    const beforeFocus = await order()
++    await row.click()
++    await expect(page.getByText(reply, { exact: true }).filter({ visible: true })).toBeVisible()
++    expect(await order()).toEqual(beforeFocus)
++
++    await tabs.and(page.locator('[aria-selected="true"]')).click({ button: 'middle' })
++    await expect(tabs).toHaveCount(originalTabs.length + 2)
++    const beforeReopen = await order()
++    await row.click()
++    await row.click()
++    await expect(tabs).toHaveCount(originalTabs.length + 3)
++    await expect(tabs.last()).toHaveAttribute('aria-selected', 'true')
++    expect((await order()).slice(0, -1)).toEqual(beforeReopen)
++
++    await tabs.and(page.locator(`[data-tree-tab="${draftId}"]`)).click()
++    await expect(composer).toHaveText(draft)
++  } finally {
++    await app.close().catch(() => undefined)
++    await provider.close()
++    sandbox.cleanup()
++  }
++})
+diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
+index 602ef959556431cc7f64294fee94844a5bffae97..2301d657a5de1af9c708e51df088d01da5d0eaa0 100644
+--- a/apps/desktop/electron/main.ts
++++ b/apps/desktop/electron/main.ts
+@@ -1256,7 +1256,13 @@ if (INSTALL_STAMP) {
+ 
+ const DESKTOP_PROFILE_CONFIG_PATH: string = path.join(app.getPath('userData'), 'active-profile.json')
+ 
++import { pulseSnapshot } from './team-pulse'
+ const HERMES_HOME: string = resolveMainHermesHome(app.getPath('home'))
++ipcMain.handle('hermes:team-pulse', event => {
++  const win = BrowserWindow.fromWebContents(event.sender)
++  if (!win || win.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame) return null
++  try { return pulseSnapshot(HERMES_HOME) } catch { return null }
++})
+ 
+ // #77311: `desktop.electron_flags` and the renderer heap ceiling
+ // (`desktop.renderer_max_old_space_mb`) used to reach Chromium only through
+diff --git a/apps/desktop/electron/preload.ts b/apps/desktop/electron/preload.ts
+index 8bfff4e1c659ec561d20d94a2ddd5faad88d7bfd..074b703dd7584e1f6796d15538bb0ae2e33a4eff 100644
+--- a/apps/desktop/electron/preload.ts
++++ b/apps/desktop/electron/preload.ts
+@@ -31,6 +31,7 @@ const localSkin = ipcRenderer.sendSync('hermes:skin:local')
+ const uiPreferencesSnapshot = ipcRenderer.sendSync('hermes:ui-preferences:snapshot')
+ 
+ contextBridge.exposeInMainWorld('hermesDesktop', {
++  teamPulse: () => ipcRenderer.invoke('hermes:team-pulse'),
+   glassSupported: translucencySupport?.glass === true,
+   translucencySupported: translucencySupport?.translucency === true,
+   // Launch-flag fact: the app was started with --local, so the renderer may
+diff --git a/apps/desktop/electron/team-pulse.ts b/apps/desktop/electron/team-pulse.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..72d0a36054d99c9e1beadc155df8d85c81493ad3
+--- /dev/null
++++ b/apps/desktop/electron/team-pulse.ts
+@@ -0,0 +1,244 @@
++import { DatabaseSync } from 'node:sqlite'
++import { join } from 'node:path'
++import { existsSync } from 'node:fs'
++export function pulseBoard(home: string) {
++  const file = join(home, 'kanban', 'boards', 'photo-team', 'kanban.db')
++  if (!existsSync(file)) return []
++  const db = new DatabaseSync(file, { readOnly: true, allowExtension: false })
++  try {
++    return db
++      .prepare(
++        `SELECT coalesce(nullif(model_override,''),'Kanban') AS model,t.status AS status,
++   substr(t.title,1,100) AS detail, r.started_at*1000 AS start FROM tasks t LEFT JOIN task_runs r ON r.id=t.current_run_id
++   WHERE t.status IN ('running','ready','todo','blocked','triage') ORDER BY t.status='running' DESC LIMIT 100`
++      )
++      .all()
++  } finally {
++    db.close()
++  }
++}
++import { readFileSync, statSync } from 'node:fs'
++import { execFile } from 'node:child_process'
++import { parse } from 'yaml'
++type Source = { provider: string; base: string; port: string }
++type Entry = { model: string; provider: string; status: string; local: true; gpu?: string; detail: string }
++const last = new Map<string, Entry[]>()
++let cache: Promise<Entry[]> | undefined,
++  expires = 0,
++  hardwareUntil = 0,
++  configTime = '',
++  sources: Source[] = []
++let cards = new Map<string, string>(),
++  bindings = new Map<string, string[]>()
++function endpoints(home: string) {
++  const file = join(home, 'config.yaml'),
++    stamp = file + statSync(file).mtimeMs
++  if (configTime === stamp) return sources
++  const cfg = parse(readFileSync(file, 'utf8'), { logLevel: 'silent' })
++  const out: Source[] = []
++  for (const [provider, v] of Object.entries<any>(cfg.providers ?? {}))
++    try {
++      const url = new URL(v.api || v.base_url)
++      if (
++        url.protocol !== 'http:' ||
++        !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
++        !url.port ||
++        url.username ||
++        url.password ||
++        url.search ||
++        url.hash
++      )
++        continue
++      const path = url.pathname.replace(/\/$/, '') || '/v1'
++      if (!path.endsWith('/v1')) continue
++      out.push({ provider, base: url.origin + path, port: url.port })
++    } catch {
++      continue
++    }
++  configTime = stamp
++  sources = out.slice(0, 32)
++  last.clear()
++  return sources
++}
++async function readApi(url: string) {
++  const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(1400) })
++  if (!res.ok || !res.body) throw Error('offline')
++  const reader = res.body.getReader(),
++    parts: Uint8Array[] = []
++  let size = 0
++  try {
++    for (;;) {
++      const { value, done } = await reader.read()
++      if (done) break
++      if ((size += value.length) > 2097152) throw Error('limit')
++      parts.push(value)
++    }
++  } finally {
++    await reader.cancel()
++  }
++  return JSON.parse(Buffer.concat(parts).toString())
++}
++function command(file: string, args: string[]): Promise<string> {
++  return new Promise(resolve =>
++    execFile(
++      join(process.env.SystemRoot || 'C:/Windows', 'System32', file),
++      args,
++      { windowsHide: true, timeout: 4000, maxBuffer: 2097152 },
++      (err, out) => resolve(err ? '' : String(out))
++    )
++  )
++}
++async function hardware(active: boolean) {
++  if (Date.now() < hardwareUntil) return
++  hardwareUntil = Date.now() + (active ? 12000 : 30000)
++  const query = (what: string) => command('nvidia-smi.exe', ['--query-' + what, '--format=csv,noheader'])
++  const [inventory, apps, net, engines] = await Promise.all([
++    query('gpu=index,uuid,name'),
++    active ? query('compute-apps=pid,gpu_uuid') : '',
++    active ? command('netstat.exe', ['-ano', '-p', 'tcp']) : '',
++    active
++      ? command('WindowsPowerShell/v1.0/powershell.exe', [
++          '-NoProfile',
++          '-NonInteractive',
++          '-Command',
++          `Get-CimInstance Win32_Process -Filter "Name='basalt.exe'" | ForEach-Object { if($_.CommandLine -match '([^"\\\\/]+[.]basalt)'){ Write-Output ("{0}|{1}" -f $_.ProcessId,$Matches[1]) } }`
++        ])
++      : ''
++  ])
++  const names = new Map<string, string>(),
++    next = new Map<string, string[]>(),
++    owners = new Map<string, string[]>()
++  for (const line of inventory.trim().split(/\r?\n/)) {
++    const [i, id, n] = line.split(/,\s*/)
++    if (n) {
++      const name = n.replace(/^NVIDIA (GeForce )?(RTX )?/, '')
++      names.set(i, name)
++      names.set(id, name)
++    }
++  }
++  for (const line of apps.trim().split(/\r?\n/)) {
++    const [pid, id] = line.split(/,\s*/)
++    if (names.has(id)) owners.set(pid, [...new Set([...(owners.get(pid) || []), names.get(id)!])])
++  }
++  for (const line of net.split(/\r?\n/)) {
++    const fields = line.trim().split(/\s+/)
++    if (fields[3] === 'LISTENING' && owners.has(fields[4]))
++      next.set('port:' + fields[1].split(':').pop(), owners.get(fields[4])!)
++  }
++  const seen = new Set<string>()
++  for (const line of engines.split(/\r?\n/)) {
++    const [pid, file] = line.split('|')
++    if (file && owners.has(pid)) {
++      const k = file.toLowerCase()
++      if (seen.has(k)) next.delete(k)
++      else next.set(k, owners.get(pid)!)
++      seen.add(k)
++    }
++  }
++  cards = names
++  bindings = next
++}
++export function stateOf(item: any, stats: any) {
++  const value = String(item.status?.value ?? item.status ?? '').toLowerCase()
++  if (item.asleep) return 'sleep'
++  if (['loading', 'starting', 'initializing'].includes(value)) return 'loading'
++  if (['error', 'failed'].includes(value)) return 'failed'
++  if (['unloaded', 'stopped'].includes(value)) return 'unloaded'
++  if (stats?.model === item.id && stats?.concurrency?.running > 0) return 'working'
++  return value === 'loaded' || item.loaded === true ? 'loaded' : 'available'
++}
++async function discover(home: string) {
++  const targets = endpoints(home)
++  let preset: any = {}
++  try {
++    preset = JSON.parse(readFileSync('B:/Basalt/hermes-models.json', 'utf8').replace(/^\uFEFF/, ''))
++  } catch {}
++  const results = await Promise.all(
++    targets.map(async s => {
++      try {
++        const body = await readApi(s.base + '/models')
++        if (!Array.isArray(body.data)) throw Error()
++        const data = body.data
++          .filter((x: any) => typeof x?.id === 'string' && x.id.length > 0 && x.id.length <= 512)
++          .slice(0, 128)
++        const basalt = data.some((x: any) => x.owned_by === 'basalt')
++        const stats =
++          basalt && data.some((x: any) => x.status?.value === 'loaded')
++            ? await readApi(s.base + '/status').catch(() => null)
++            : null
++        return { s, data, stats, basalt }
++      } catch {
++        return { s, data: null, stats: null, basalt: false }
++      }
++    })
++  )
++  const active = results.some(r =>
++    r.data?.some((x: any) => !['unloaded', 'failed', 'sleep'].includes(stateOf(x, r.stats)))
++  )
++  if (active && !wasActive) hardwareUntil = 0
++  wasActive = active
++  await hardware(active)
++  return results.flatMap(({ s, data, stats, basalt }) => {
++    if (!data)
++      return (last.get(s.provider) ?? []).map(row => ({
++        ...row,
++        status: 'unknown',
++        gpu: undefined,
++        detail: s.provider + ' · нет связи'
++      }))
++    const rows: Entry[] = data.map((x: any) => {
++      const status = stateOf(x, stats)
++      const spec =
++        basalt && String(preset.server?.port ?? 8080) === s.port && Array.isArray(preset.models)
++          ? preset.models.find((m: any) => m.alias === x.id)
++          : null
++      const file = String(spec?.model || '')
++        .split(/[\\/]/)
++        .pop()!
++        .toLowerCase()
++      const actual = ['unloaded', 'failed', 'sleep'].includes(status)
++        ? null
++        : file
++          ? bindings.get(file)
++          : data.length === 1
++            ? bindings.get('port:' + s.port)
++            : null
++      const planned = String(spec?.gpu ?? '')
++        .split(',')
++        .filter(Boolean)
++        .map(i => cards.get(i.trim()) || 'GPU ' + i)
++        .join(' + ')
++      const gpu = actual?.join(' + ') || (planned ? '→ ' + planned : '')
++      return {
++        provider: s.provider,
++        model: x.id,
++        status,
++        local: true,
++        gpu,
++        detail:
++          `${s.provider} :${s.port}` +
++          (actual ? ' · GPU процесса: ' + gpu : planned ? ' · По настройкам: ' + planned : ' · GPU не определена')
++      }
++    })
++    last.set(s.provider, rows)
++    return rows
++  })
++}
++let wasActive = false
++export async function pulseSnapshot(home: string) {
++  if (!cache || Date.now() >= expires) {
++    expires = Infinity
++    cache = discover(home)
++      .catch(() => [])
++      .finally(() => {
++        expires = Date.now() + 2500
++      })
++  }
++  let board: any[] = []
++  try {
++    board = pulseBoard(home)
++  } catch {
++    board = [{ model: 'Kanban', status: 'unknown' }]
++  }
++  return [...(await cache), ...board]
++}
+diff --git a/apps/desktop/src/app/chat/new-session-drag.ts b/apps/desktop/src/app/chat/new-session-drag.ts
+index ee7e7a5d28cfad12b4f48b4cf75128cc95335e61..1389d4f8579fa04b6ae1843008e298ba5a9329b3 100644
+--- a/apps/desktop/src/app/chat/new-session-drag.ts
++++ b/apps/desktop/src/app/chat/new-session-drag.ts
+@@ -53,6 +53,8 @@ export type NewSessionSplitHandler = (
+     route?: AgentProfileRoute | null
+     /** Bind the create to the project row's armed New chat (`$pendingPortalProjectForNewChat`). */
+     claimPendingProject?: boolean
++    /** Ordinary New chat: always append a tab, even while another create is pending. */
++    freshTab?: boolean
+   }
+ ) => void
+ 
+diff --git a/apps/desktop/src/app/chat/new-session-tab.test.tsx b/apps/desktop/src/app/chat/new-session-tab.test.tsx
+index 4b959abcbaccde1d6afdad96e371f4250d5a5188..262ef9ae2be333a85807377b79d1d3d99527da0a 100644
+--- a/apps/desktop/src/app/chat/new-session-tab.test.tsx
++++ b/apps/desktop/src/app/chat/new-session-tab.test.tsx
+@@ -155,7 +155,7 @@ beforeEach(async () => {
+   window.hermesDesktop = { profile: { setDefault: async (route: DesktopProfileRoute) => route } } as never
+   vi.mocked(requestGatewayForAgent).mockReset()
+   await setDefaultProfile(OLD)
+-  // Main shows a loaded conversation, so the "+" has no blank main to front.
++  // Start with an existing conversation in the main tab.
+   session.$selectedStoredSessionId.set('loaded-chat')
+   session.setActiveSessionId('existing-runtime')
+ })
+@@ -166,21 +166,25 @@ afterEach(() => {
+   vi.clearAllMocks()
+ })
+ 
+-describe('the registered New session "+" action (#145594)', () => {
+-  it('fronts a blank main instead of creating a session', async () => {
++describe('the registered New session "+" action', () => {
++  it('creates separate tabs even when main is blank', async () => {
+     session.$selectedStoredSessionId.set(null)
+     session.setActiveSessionId(null)
++    const releases = holdCreates()
+     const plus = mountPlus()
+ 
+     plus()
+     plus()
+     plus()
+     await flush()
++    await act(async () => releases.forEach(release => release()))
++    await flush()
+ 
+-    expect(creates()).toHaveLength(0)
++    expect(creates()).toHaveLength(3)
++    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['draft-1', 'draft-2', 'draft-3'])
+   })
+ 
+-  it('keeps a still-pending create single-flight: repeated clicks land on that one draft', async () => {
++  it('creates a separate draft for each click while another create is pending', async () => {
+     const releases = holdCreates()
+     const plus = mountPlus()
+ 
+@@ -192,13 +196,8 @@ describe('the registered New session "+" action (#145594)', () => {
+     await act(async () => releases.forEach(release => release()))
+     await flush()
+ 
+-    expect(creates()).toHaveLength(1)
+-    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['draft-1'])
+-
+-    // Settled: the draft is now a real blank tab, and "+" keeps fronting it.
+-    plus()
+-    await flush()
+-    expect(creates()).toHaveLength(1)
++    expect(creates()).toHaveLength(3)
++    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['draft-1', 'draft-2', 'draft-3'])
+   })
+ 
+   it('a failed create does not latch the "+" shut', async () => {
+@@ -241,10 +240,19 @@ describe('the registered New session "+" action (#145594)', () => {
+     // The old owner's draft is left intact, not re-homed.
+     expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['old-draft', 'new-draft'])
+ 
+-    // Same owner as the default again: the blank draft is fronted, not duplicated.
++    vi.mocked(requestGatewayForAgent).mockResolvedValueOnce({
++      session_id: 'rt-another',
++      stored_session_id: 'another-draft',
++      info: {}
++    })
+     plus()
+     await flush()
+-    expect(creates()).toHaveLength(2)
++    expect(creates()).toHaveLength(3)
++    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual([
++      'old-draft',
++      'new-draft',
++      'another-draft'
++    ])
+   })
+ })
+ 
+diff --git a/apps/desktop/src/app/chat/new-session-tab.ts b/apps/desktop/src/app/chat/new-session-tab.ts
+index 3a3a84ead4dec38953a7f208f37f95344a193902..f737bd59974388a8a84164c61fc1b012e386615b 100644
+--- a/apps/desktop/src/app/chat/new-session-tab.ts
++++ b/apps/desktop/src/app/chat/new-session-tab.ts
+@@ -5,7 +5,6 @@ import { $workspaceMode, $workspaceNewSessionTarget, $workspaceOwnerKey } from '
+ import { type AgentProfileRoute, normalizeProfileKey } from '@/store/profile'
+ 
+ import type { NewSessionSplitHandler } from './new-session-drag'
+-import { frontUntouchedDraftTab } from './reuse-draft-tab'
+ 
+ type OpenNewSessionTile = ReturnType<typeof useSessionActions>['openNewSessionTile']
+ type TabTarget = Parameters<NewSessionSplitHandler>[1]
+@@ -63,9 +62,9 @@ function singleFlight(key: string, create: () => Promise<void>): void {
+  * the workspace zone) WITHOUT polluting the session list. Created
+  * `listed: false`, so each new tab's in-memory session stays out of the
+  * sidebar until its first message persists a turn and a refresh surfaces it —
+- * Cursor-style. Several may be open, but only one blank: an untouched draft
+- * (main or a tab) of the default owner is fronted instead of minting a
+- * twin, and so is a draft still being created (#145594).
++ * Cursor-style. EVERY action appends its own tab, even while another draft is
++ * pending or an untouched blank tab is open — a new session never replaces
++ * the tab you were typing in.
+  *
+  * Bot Mode aims the "+" at the selected bot's own profile. Anything short of
+  * an exact route — a group chat's `blocked` target, an orphaned roster row —
+@@ -91,11 +90,19 @@ export function openNewSessionTab(openNewSessionTile: OpenNewSessionTile): void
+     return
+   }
+ 
+-  if (pendingCreates.has(DEFAULT_TAB_KEY) || frontUntouchedDraftTab()) {
+-    return
+-  }
++  // Always mint a new tab; the pending set only drives the "+" busy glyph,
++  // it never swallows a click.
++  const create = openNewSessionTile('center', { listed: false })
++
++  pendingCreates.set(DEFAULT_TAB_KEY, create)
++  $pendingNewSessionTabs.set(new Set(pendingCreates.keys()))
+ 
+-  singleFlight(DEFAULT_TAB_KEY, () => openNewSessionTile('center', { listed: false }))
++  void create.finally(() => {
++    if (pendingCreates.get(DEFAULT_TAB_KEY) === create) {
++      pendingCreates.delete(DEFAULT_TAB_KEY)
++      $pendingNewSessionTabs.set(new Set(pendingCreates.keys()))
++    }
++  })
+ }
+ 
+ /**
+@@ -108,13 +115,17 @@ export function openNewSessionTab(openNewSessionTile: OpenNewSessionTile): void
+  * claim (a phantom "New chat" row), and folderless projects of one agent share a key.
+  */
+ export function openNewSessionTabFor(openNewSessionTile: OpenNewSessionTile, target?: TabTarget): void {
+-  const create = () => openNewSessionTile('center', { ...target, listed: false })
++  const { freshTab, ...rest } = target ?? {}
++  const create = () => openNewSessionTile('center', { ...rest, listed: false })
+ 
+-  if (target?.claimPendingProject) {
++  // A project "+" and the ordinary New chat button each mint their own tab.
++  // Other "+" actions stay single-flight so a second click during a slow
++  // session.create does not open a twin.
++  if (rest.claimPendingProject || freshTab) {
+     void create()
+ 
+     return
+   }
+ 
+-  singleFlight(newSessionTabKey(target), create)
++  singleFlight(newSessionTabKey(rest), create)
+ }
+diff --git a/apps/desktop/src/app/chat/sidebar/index.tsx b/apps/desktop/src/app/chat/sidebar/index.tsx
+index 1c9a30158deb9b89ee37238555549e96bc7411b2..0d392f5d98d51e7de9f669712d9242ed3f1354fe 100644
+--- a/apps/desktop/src/app/chat/sidebar/index.tsx
++++ b/apps/desktop/src/app/chat/sidebar/index.tsx
+@@ -153,6 +153,7 @@ import { navItemActive, NavItemTrailing, useSidebarNavItems } from './nav-items'
+ import { orderByIds, reconcileOrderIds, resolveManualSessionOrderIds, sameIds } from './order'
+ import { filterSessionsByProfileScope } from './profile-scope'
+ import { ProfileRail } from './profile-switcher'
++import { TeamPulse } from './team-pulse'
+ import { ProjectDialog } from './project-dialog'
+ import { filterToSessionBearingProjects, resolveLiveProjectFilter } from './project-filter'
+ import {
+@@ -1960,6 +1961,7 @@ export function ChatSidebar({
+ 
+         {!showSessionSections && <SidebarBlankState onNewProject={openProjectCreate} />}
+ 
++        <TeamPulse />
+         {/* Off, the statusbar's profile dropdown (beside the gateway switcher)
+             takes over — the rail is a duplicate door for bot-only setups. */}
+         {profileRailVisible && (
+diff --git a/apps/desktop/src/app/chat/sidebar/pulse-model.ts b/apps/desktop/src/app/chat/sidebar/pulse-model.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f7b606f66003d957db9b1c5c41303376e575fd2
+--- /dev/null
++++ b/apps/desktop/src/app/chat/sidebar/pulse-model.ts
+@@ -0,0 +1,65 @@
++export type Signal = {
++  model: string
++  status: string
++  provider?: string
++  detail?: string
++  start?: number
++  gpu?: string
++  local?: boolean
++}
++export const defaults = ['Astra', 'Sol', 'Luna']
++const order = [
++  'idle',
++  'unloaded',
++  'available',
++  'unknown',
++  'sleep',
++  'loaded',
++  'todo',
++  'ready',
++  'background',
++  'running',
++  'working',
++  'loading',
++  'tool',
++  'stalled',
++  'needs-input',
++  'triage',
++  'blocked',
++  'failed'
++]
++export function combine(current: string, signals: Signal[], provider = '') {
++  type Row = Signal & { name: string; key: string; lines: Signal[]; selected: boolean }
++  const map = new Map<string, Row>()
++  const all: Signal[] = [
++    ...defaults.map(model => ({ model, status: 'idle' })),
++    ...signals,
++    { model: current, provider, status: 'idle' }
++  ]
++  for (const row of all) {
++    if (!row.model) continue
++    const candidates = signals.filter(s => s.provider && s.model === row.model)
++    const providers = new Set(candidates.map(s => s.provider?.toLowerCase()))
++    const route =
++      row.provider?.toLowerCase() || (providers.size === 1 ? candidates[0]?.provider?.toLowerCase() : '') || ''
++    const local = candidates.some(s => s.local && s.provider?.toLowerCase() === route)
++    const alias = !local && row.model.match(/^(?:.*\/)?gpt-\d+(?:\.\d+)?-(astra|sol|luna)$/i)?.[1]?.toLowerCase()
++    const name = alias ? alias[0].toUpperCase() + alias.slice(1) : row.model
++    const key = !local && defaults.includes(name) ? name : JSON.stringify([route, name])
++    const prev = map.get(key),
++      lines = prev?.lines ?? []
++    if (row.status !== 'idle') lines.push(row)
++    const top = !prev || order.indexOf(row.status) >= order.indexOf(prev.status) ? row : prev
++    map.set(key, {
++      ...top,
++      key,
++      name,
++      lines,
++      provider: route,
++      local: local || !!row.local,
++      gpu: row.gpu || prev?.gpu,
++      selected: row === all.at(-1)
++    })
++  }
++  return [...map.values()]
++}
+diff --git a/apps/desktop/src/app/chat/sidebar/simplified-global-nav.test.tsx b/apps/desktop/src/app/chat/sidebar/simplified-global-nav.test.tsx
+index ccf68c4f763c3494af586149fb59a26cb272c634..0fb3c8f717bb11f8d9ff7deab9b74ebb51a42053 100644
+--- a/apps/desktop/src/app/chat/sidebar/simplified-global-nav.test.tsx
++++ b/apps/desktop/src/app/chat/sidebar/simplified-global-nav.test.tsx
+@@ -57,6 +57,13 @@ afterEach(() => {
+   $updateOverlayOpen.set(false)
+ })
+ 
++it('places the model stack directly above the notifications footer', () => {
++  mount()
++  const panel = screen.getByRole('region', {name:'Активность моделей'})
++  expect(panel.nextElementSibling?.classList.contains('portal-rail-foot')).toBe(true)
++  expect([...panel.querySelectorAll('[data-pulse-card]')].map(el=>el.getAttribute('data-pulse-card')).slice(0,3)).toEqual(['Astra','Sol','Luna'])
++})
++
+ /** A page that owns a sidebar panel (Agents, Schedules, Settings) is on screen. */
+ function PanelPage() {
+   usePageSidebarOpen()
+diff --git a/apps/desktop/src/app/chat/sidebar/simplified-global-nav.tsx b/apps/desktop/src/app/chat/sidebar/simplified-global-nav.tsx
+index 37b6dda9a99e428798d33e277a80fe1ff658e096..3cd9a95f2a6061048753529d69a44c3d0e2a9b43 100644
+--- a/apps/desktop/src/app/chat/sidebar/simplified-global-nav.tsx
++++ b/apps/desktop/src/app/chat/sidebar/simplified-global-nav.tsx
+@@ -76,6 +76,8 @@ import { $openSheet } from '../../shell/shell-sheet'
+ import type { SidebarNavItem } from '../../types'
+ 
+ import { INBOX_NAV_ITEM, inboxNavShown } from './inbox-nav-badge'
++import { Slot } from '@/contrib/react/slot'
++import { TeamPulse } from './team-pulse'
+ import { useIaNavigationMetrics } from './use-ia-navigation-metrics'
+ import { useSimplifiedPluginPages } from './use-simplified-plugin-pages'
+ 
+@@ -1023,6 +1025,12 @@ export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavP
+           </div>
+         </>
+       )}
++      {!collapsed && (
++        <>
++          <Slot area="sidebar.teamPulse.accounts" />
++          <TeamPulse />
++        </>
++      )}
+       <div className="portal-rail-group portal-rail-foot">
+         {footer}
+         <PortalUpdateRow />
+diff --git a/apps/desktop/src/app/chat/sidebar/simplified-new-session.tsx b/apps/desktop/src/app/chat/sidebar/simplified-new-session.tsx
+index 3f82b16382c00031af12b448b00935ba97f4ee5d..88cee9054ebc88cf62b6cc92703aa4c2afb5c306 100644
+--- a/apps/desktop/src/app/chat/sidebar/simplified-new-session.tsx
++++ b/apps/desktop/src/app/chat/sidebar/simplified-new-session.tsx
+@@ -172,6 +172,18 @@ export function SimplifiedNewSession({
+     setOpen(next)
+   }
+ 
++  function openAgent(agent: Parameters<typeof startSimplifiedAgentSession>[0]) {
++    // The portal host can stack a tab. Without that callback (tests, older
++    // hosts) keep the fresh-draft path, which replaces the open chat.
++    if (onSplit) {
++      onSplit('center', { ...newSessionSplitTarget(agent), freshTab: true })
++
++      return
++    }
++
++    startSimplifiedAgentSession(agent)
++  }
++
+   /** The row's command. Answers whether it opened a chat, so the keyboard shortcut falls back to the
+    *  shell's own fresh draft when this row has nothing to start (see the claim below). */
+   function request(): boolean {
+@@ -180,7 +192,7 @@ export function SimplifiedNewSession({
+ 
+     if (selected) {
+       recordIaAction('ia.new_session.specific')
+-      startSimplifiedAgentSession(selected)
++      openAgent(selected)
+ 
+       return true
+     }
+@@ -202,10 +214,10 @@ export function SimplifiedNewSession({
+ 
+     if (agent) {
+       recordIaAction('ia.new_session.specific')
+-      startSimplifiedAgentSession(agent)
++      openAgent(agent)
+     } else {
+       recordIaAction('ia.new_session.default')
+-      startSimplifiedAgentSession({ connectionId: owner, profile: defaultProfile })
++      openAgent({ connectionId: owner, profile: defaultProfile })
+     }
+   }
+ 
+diff --git a/apps/desktop/src/app/chat/sidebar/team-pulse.test.ts b/apps/desktop/src/app/chat/sidebar/team-pulse.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c2cd45c525748cbe07897eddb1d652f5ce48abb
+--- /dev/null
++++ b/apps/desktop/src/app/chat/sidebar/team-pulse.test.ts
+@@ -0,0 +1,42 @@
++import { expect, it } from 'vitest'
++import { combine } from './pulse-model'
++it('separates local models, queue, background and live turns', () => {
++  const rows = combine('Qwen 4', [
++    { model: 'gpt-6.3-astra', status: 'background' },
++    { model: 'gpt-6.3-astra', status: 'working' },
++    { model: 'Qwen 4', status: 'working' },
++    { model: 'llama-local', status: 'needs-input' },
++    { model: 'gpt-6-luna', status: 'todo' }
++  ])
++  expect(rows.map(r => [r.name, r.status])).toEqual([
++    ['Astra', 'working'],
++    ['Sol', 'idle'],
++    ['Luna', 'todo'],
++    ['Qwen 4', 'working'],
++    ['llama-local', 'needs-input']
++  ])
++  expect(combine('Qwen 4', []).at(-1)?.status).toBe('idle')
++})
++it('splits identical names by provider and keeps residency separate from turns', () => {
++  const rows = combine(
++    'Same',
++    [
++      { model: 'Same', provider: 'a', status: 'loaded', gpu: '5070 Ti' },
++      { model: 'Same', provider: 'b', status: 'loaded', gpu: '5090' },
++      { model: 'Same', provider: 'b', status: 'tool' }
++    ],
++    'b'
++  )
++  expect(rows.slice(3).map(r => [r.provider, r.status, r.gpu])).toEqual([
++    ['a', 'loaded', '5070 Ti'],
++    ['b', 'tool', '5090']
++  ])
++})
++it('does not infer work from residency, or assign ambiguous turns to a GPU', () => {
++  const rows = combine('', [
++    { model: 'X', provider: 'a', status: 'loading' },
++    { model: 'X', provider: 'b', status: 'unloaded' },
++    { model: 'X', status: 'working' }
++  ])
++  expect(rows.slice(3).map(r => r.status)).toEqual(['loading', 'unloaded', 'working'])
++})
+diff --git a/apps/desktop/src/app/chat/sidebar/team-pulse.tsx b/apps/desktop/src/app/chat/sidebar/team-pulse.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..010c9bf5909375fe5413390e8c699e67c1025f70
+--- /dev/null
++++ b/apps/desktop/src/app/chat/sidebar/team-pulse.tsx
+@@ -0,0 +1,293 @@
++import { useEffect, useState } from 'react'
++import { $currentModel, $currentProvider, $sessions } from '@/store/session'
++import { $sessionStates } from '@/store/session-states'
++import { $sessionDotStateById } from '@/store/session-dot-state'
++import { defaults, combine, type Signal } from './pulse-model'
++
++const labels: Record<string, string> = {
++  idle: 'Свободна',
++  working: 'Думает',
++  loading: 'Загружается',
++  loaded: 'Загружена',
++  unloaded: 'Выгружена',
++  sleep: 'Сон',
++  available: 'Доступна',
++  failed: 'Ошибка',
++  tool: 'Действие',
++  background: 'В фоне',
++  running: 'Задание',
++  stalled: 'Тишина',
++  'needs-input': 'Ждёт вас',
++  todo: 'В очереди',
++  ready: 'На старте',
++  blocked: 'Блокировка',
++  triage: 'Проверка',
++  unknown: 'Нет связи'
++}
++function tone(s: string) {
++  if (['blocked', 'triage', 'unknown', 'failed'].includes(s)) return '#ec6576'
++  if (['needs-input', 'stalled'].includes(s)) return '#e59b29'
++  if (['working', 'running'].includes(s)) return '#1eb888'
++  if (s === 'loading') return '#dca23e'
++  if (s === 'loaded') return '#43b7b3'
++  if (['available', 'sleep', 'unloaded'].includes(s)) return 'var(--dt-muted-foreground)'
++  if (s === 'tool' || s === 'background') return '#459ee8'
++  return s === 'idle' ? 'var(--dt-muted-foreground)' : '#a484e8'
++}
++function snapshot(board: Signal[]) {
++  const dots = $sessionDotStateById.get(),
++    seen = new Set<string>(),
++    signals: Signal[] = []
++  for (const [id, s] of Object.entries($sessionStates.get())) {
++    if (!s) continue
++    const key = s.storedSessionId || id
++    const status = s.needsInput
++      ? 'needs-input'
++      : dots[key] === 'stalled'
++        ? 'stalled'
++        : s.busy || s.turnLive || s.awaitingResponse
++          ? 'working'
++          : dots[key]
++    if (!status || ['draft', 'unread', 'idle'].includes(status) || !s.model) continue
++    seen.add(key)
++    const part = s.messages
++      .at(-1)
++      ?.parts.findLast(p => p.type === 'tool-call' && !p.completedAt && !p.interrupted && p.result === undefined)
++    const tool = part?.type === 'tool-call' ? part.toolName : ''
++    signals.push({
++      model: s.model,
++      provider: s.provider || undefined,
++      status: tool && status === 'working' ? 'tool' : status,
++      start: s.turnStartedAt || undefined,
++      detail: [s.provider, tool].filter(Boolean).join(' · ')
++    })
++  }
++  for (const s of $sessions.get()) {
++    const status = dots[s.id]
++    if (!seen.has(s.id) && s.model && status && !['idle', 'unread', 'draft'].includes(status))
++      signals.push({ model: s.model, status, detail: s.title || 'Чат' })
++  }
++  return combine($currentModel.get(), board.concat(signals), $currentProvider.get())
++}
++const pref = 'team-pulse.height.3'
++const clamp = (n: number) => Math.min(800, Math.max(94, n))
++export function TeamPulse() {
++  const [height, setHeight] = useState(() => clamp(Number(localStorage.getItem(pref)) || 230))
++  const [rows, setRows] = useState(() => snapshot([])),
++    [open, select] = useState('')
++  useEffect(() => {
++    let off = false,
++      timer = 0
++    const tick = async () => {
++      const api = (window as unknown as { hermesDesktop?: { teamPulse?: () => Promise<Signal[] | null> } })
++        .hermesDesktop
++      let board: Signal[] | null = []
++      try {
++        if (api?.teamPulse) board = await api.teamPulse()
++      } catch {
++        board = null
++      }
++      if (off) return
++      setRows(snapshot(board ?? [{ model: 'Kanban', status: 'unknown' }]))
++      timer = window.setTimeout(tick, 1000)
++    }
++    void tick()
++    return () => {
++      off = true
++      clearTimeout(timer)
++    }
++  }, [])
++  const resize = (n: number) => {
++    setHeight(clamp(n))
++    localStorage.setItem(pref, String(clamp(n)))
++  }
++  type Item = (typeof rows)[number]
++  const [manage, setManage] = useState(false)
++  type Pref = { mode: string; model: string; provider?: string }
++  const [prefs, save] = useState<Record<string, Pref>>(() => {
++    try {
++      return JSON.parse(localStorage.getItem('pulse.prefs.2') || '{}') ?? {}
++    } catch {
++      return {}
++    }
++  })
++  const mode = (key: string) => prefs[key]?.mode ?? (defaults.includes(key) ? 'pin' : 'auto')
++  const set = (r: Item, value: string) => {
++    const next = { ...prefs, [r.key]: { mode: value, model: r.name, provider: r.provider } }
++    save(next)
++    localStorage.setItem('pulse.prefs.2', JSON.stringify(next))
++  }
++  const list = [...rows]
++  for (const [key, p] of Object.entries(prefs))
++    if (p.mode !== 'auto' && !list.some(r => r.key === key))
++      list.push({
++        key,
++        name: p.model,
++        model: p.model,
++        provider: p.provider,
++        status: 'unknown',
++        selected: false,
++        lines: []
++      })
++  const shown = list.filter(
++    r =>
++      mode(r.key) !== 'hide' &&
++      (mode(r.key) === 'pin' ||
++        r.selected ||
++        !['idle', 'unloaded', 'available', 'sleep', 'unknown'].includes(r.status) ||
++        r.lines.some(l => !l.local))
++  )
++  const people = shown.filter(r => defaults.includes(r.key)),
++    others = shown
++      .filter(r => !defaults.includes(r.key))
++      .sort((a, b) => Number(mode(b.key) === 'pin') - Number(mode(a.key) === 'pin'))
++  const active = list.find(r => r.key === open)
++  const label = (s: Signal) => labels[s.status] || s.status
++  const time = (s: Signal) => (s.start ? ` · ${Math.max(0, Math.floor((Date.now() - s.start) / 1000))} с` : '')
++  const options = (r: Item) => (
++    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
++      {[
++        ['pin', 'Закрепить'],
++        ['auto', 'Авто'],
++        ['hide', 'Скрыть']
++      ].map(([value, text]) => (
++        <button
++          key={value}
++          aria-pressed={mode(r.key) === value}
++          onClick={() => set(r, value)}
++          style={{
++            padding: '2px 6px',
++            borderRadius: 5,
++            fontSize: 11,
++            background: mode(r.key) === value ? 'var(--dt-foreground)' : 'transparent',
++            color: mode(r.key) === value ? 'var(--dt-background)' : 'inherit',
++            border: '1px solid var(--dt-border)'
++          }}
++        >
++          {text}
++        </button>
++      ))}
++    </div>
++  )
++  const cell = (r: Item) => {
++    const color = tone(r.status)
++    const meta = [r.provider, r.gpu].filter(Boolean).join(' · ')
++    return <button type="button" key={r.key} data-pulse-card={r.name}
++      title={[r.model,meta,label(r)].filter(Boolean).join(' · ')} aria-expanded={r.key === open}
++      onClick={() => {setManage(false); select(r.key === open ? '' : r.key)}}
++      className="flex w-full min-w-0 items-center text-left hover:brightness-95 focus-visible:ring-2"
++      style={{gap:12,padding:'9px 10px',minHeight:59,borderRadius:'var(--portal-sidebar-agent-radius,11px)',
++        border:'1px solid color-mix(in srgb, var(--portal-raw-blue,#0000f2) 47%, var(--dt-card))', background:'var(--dt-card)',boxShadow:'var(--portal-sidebar-agent-shadow)'}}>
++      <span aria-hidden className={['working','running','tool','loading'].includes(r.status)?'motion-safe:animate-pulse':''} style={{display:'grid',placeItems:'center',flexShrink:0,width:32,height:32,borderRadius:'50%',fontSize:14,fontWeight:600,background:color,color:color.startsWith('var')?'var(--dt-background)':['#e59b29','#dca23e'].includes(color)?'#1a1206':'#fff'}}>
++        {r.name.slice(0,1).toUpperCase()}
++      </span>
++      <span className="min-w-0 flex-1">
++        <span className="block truncate" style={{fontSize:14,fontWeight:600,lineHeight:'20px'}}>{r.name}</span>
++        <span className="block text-muted-foreground" style={{fontSize:12,lineHeight:'17px'}}>{label(r)}{time(r)}</span>
++        {meta && !defaults.includes(r.key) && <span className="block truncate text-muted-foreground" style={{fontSize:11}}>{meta}</span>}
++      </span>
++    </button>
++  }
++  return (
++    <section
++      aria-label="Активность моделей"
++      data-team-pulse="3"
++      className="shrink-0 text-foreground"
++      style={{ alignSelf:'stretch', minWidth:0, minHeight:0, maxHeight:`min(45%, ${height}px)`, overflowY: 'auto', fontSize: 12 }}
++    >
++      <div
++        style={{
++          display: 'flex',
++          alignItems: 'center',
++          gap: 8,
++          position: 'sticky',
++          top: 0,
++          zIndex: 1,
++          background: 'var(--portal-sidebar-background,var(--dt-card))'
++        }}
++      >
++        <div style={{ flex: 1 }}>
++          {' '}
++          <div
++            role="separator"
++            aria-label="Высота индикатора"
++            aria-orientation="horizontal"
++            aria-valuenow={height}
++            aria-valuemin={94}
++            aria-valuemax={800}
++            tabIndex={0}
++            style={{ height: 9, cursor: 'ns-resize', touchAction: 'none', display: 'grid', placeItems: 'center' }}
++            onDoubleClick={() => resize(230)}
++            onKeyDown={e => {
++              if (['ArrowUp', 'ArrowDown'].includes(e.key)) {
++                e.preventDefault()
++                resize(height + (e.key === 'ArrowUp' ? 6 : -6))
++              }
++            }}
++            onPointerDown={e => {
++              e.currentTarget.setPointerCapture(e.pointerId)
++              e.currentTarget.dataset.origin = String(height + e.clientY)
++            }}
++            onPointerMove={e => {
++              if (e.currentTarget.hasPointerCapture(e.pointerId))
++                resize(Number(e.currentTarget.dataset.origin) - e.clientY)
++            }}
++          >
++            <span
++              style={{ width: 38, height: 3, borderRadius: 4, background: 'var(--dt-muted-foreground)', opacity: 0.46 }}
++            />
++          </div>
++        </div>
++        <button
++          style={{ padding: '3px 6px' }}
++          aria-expanded={manage}
++          aria-label="Управление моделями"
++          onClick={() => {
++            select('')
++            setManage(!manage)
++          }}
++        >
++          {manage ? 'Готово' : 'Модели · ' + list.length + ' ☰'}
++        </button>
++      </div>
++      {manage && (
++        <div className="bg-card rounded-lg border p-2" style={{ maxHeight: 255, overflowY: 'auto' }}>
++          <div className="text-muted-foreground">
++            Авто — выбранные, загруженные и активные. Стрелка → означает назначение в настройках.
++          </div>
++          {list.map(r => (
++            <div
++              key={r.key}
++              style={{ padding: '6px 0', borderTop: '1px solid var(--dt-border)', overflowWrap: 'anywhere' }}
++            >
++              <strong>{r.name}</strong>
++              <div style={{ marginBottom: 4 }}>{[r.provider, r.gpu, label(r)].filter(Boolean).join(' · ')}</div>
++              {options(r)}
++            </div>
++          ))}
++        </div>
++      )}
++      {active && (
++        <div
++          className="bg-card rounded-lg border p-2"
++          style={{ overflowWrap: 'anywhere', maxHeight: 165, overflowY: 'auto' }}
++        >
++          <button aria-label="Закрыть сведения" style={{ float: 'right', padding: '0 6px' }} onClick={() => select('')}>
++            ×
++          </button>
++          <strong>{active.model}</strong>
++          {active.lines.map((s, i) => (
++            <div key={i}>
++              {label(s)}
++              {s.detail ? ' · ' + s.detail : ''}
++              {time(s)}
++            </div>
++          ))}
++          {!active.lines.length && <div>{label(active)}</div>}
++          {options(active)}
++        </div>
++      )}
++      {shown.length > 0 && <div style={{display:'flex',flexDirection:'column',gap:7,padding:'3px 2px'}}>{[...people,...others].map(cell)}</div>}
++    </section>
++  )
++}
+diff --git a/apps/desktop/src/app/contrib/wiring.tsx b/apps/desktop/src/app/contrib/wiring.tsx
+index b2a8827d8c1b90ecaa88bb4e6843028a247a385b..91b95d4493a2edb4917c0e8bca766c6118031e95 100644
+--- a/apps/desktop/src/app/contrib/wiring.tsx
++++ b/apps/desktop/src/app/contrib/wiring.tsx
+@@ -101,7 +101,6 @@ import { useHudHandoff } from '../hud/handoff'
+ import { ModelPickerOverlay } from '../model-picker-overlay'
+ import { ModelVisibilityOverlay } from '../model-visibility-overlay'
+ import {
+-  mainChatOccupied,
+   openSession,
+   openSessionFromPicker,
+   type OpenSessionNavigate,
+@@ -707,16 +706,16 @@ export function ContribWiring({ children }: { children: ReactNode }) {
+   // workspace; an explicit worktree path also drills the sidebar into that
+   // project so the new lane is visible.
+   //
+-  // `openTab` is the sidebar "+" behavior: once a chat is loaded, stack a new
+-  // tab instead of replacing it (see mainChatOccupied). The composer's
+-  // "branch off into a new worktree" flow keeps the fresh-draft path — it
+-  // prefills the MAIN composer right after, so it has to own that surface.
++  // The sidebar "+" appends a tab — a new session never replaces a loaded
++  // chat's tab, empty or not. The composer's "branch off into a new worktree"
++  // flow keeps the fresh-draft path — it prefills the MAIN composer right
++  // after, so it has to own that surface.
+   const startSessionInWorkspace = useCallback(
+     (path: null | string, options?: { openTab?: boolean; owner?: AgentProfileRoute }) => {
+       const owner = options?.owner
+       setWorkspaceScope('sessions')
+ 
+-      if (options?.openTab && mainChatOccupied(activeSessionIdRef.current, $selectedStoredSessionId.get())) {
++      if (options?.openTab) {
+         void openNewSessionTile('center', {
+           cwd: path,
+           listed: false,
+@@ -1083,7 +1082,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
+     archiveSelectedSession,
+     openNewSessionTab,
+     requestGateway,
+-    startFreshSession: startFreshSessionDraft,
++    startFreshSession: openNewSessionTab,
+     toggleCommandCenter,
+     toggleSelectedPin
+   })
+@@ -1153,7 +1152,19 @@ export function ContribWiring({ children }: { children: ReactNode }) {
+       setCronFocusJobId(jobId)
+       navigate(CRON_ROUTE)
+     },
+-    onNavigate: selectSidebarItem,
++    onNavigate: item => {
++      // The sidebar's New session button APPENDS a tab at the end of the
++      // strip and activates it — it never replaces the tab (or a draft) that
++      // is already open.
++      if (item.action === 'new-session') {
++        setWorkspaceScope('sessions')
++        openNewSessionTab()
++
++        return
++      }
++
++      selectSidebarItem(item)
++    },
+     onNewSessionInWorkspace: (path, owner) => startSessionInWorkspace(path, { openTab: true, owner }),
+     onNewSessionSplit: (dir, opts) =>
+       // A CENTER drop or occupied-main "+" stacks a fresh TAB: the tab-strip
+@@ -1169,10 +1180,15 @@ export function ContribWiring({ children }: { children: ReactNode }) {
+     onReload: reloadFromMessage,
+     onRemoveAttachment: id => void composer.removeAttachment(id),
+     onRestoreToMessage: restoreToMessage,
+-    // Already on screen (open tile, or the main session)? Jump to its tab;
+-    // otherwise load it into main. Same owner-aware door every other session
+-    // link uses (openStoredSession).
+-    onResumeSession: openStoredSession,
++    // A plain sidebar click opens the chat in a TAB: already on screen (open
++    // tile, or the main session)? Jump to its tab without moving it; otherwise
++    // append a new tab at the end of the strip. Never replaces another tab.
++    onResumeSession: (sessionId, session) => {
++      openSession(sessionId, navigate, 'tab', {
++        ownerRoute: sessionOwnerRouteFromRow(session),
++        workspaceMode: 'sessions'
++      })
++    },
+     onRetryResume: sessionId => retryManualRouteResume(resumeSession, sessionId),
+     onSteer: steerPrompt,
+     onStartVoiceChat: said => createBackendSessionForSend(said, { voiceChat: said }),
