@@ -480,7 +480,12 @@ def _minimax_poller(session_id: str, sess: dict[str, Any]) -> None:
             if sess.get("cancelled"):
                 sess["status"] = "cancelled"
                 return
-            _minimax_save_auth_state(auth_state)
+            if sess.get("add_another"):
+                from hermes_cli.auth_commands import append_oauth_account
+                if not append_oauth_account("minimax-oauth", auth_state):
+                    raise RuntimeError("could not add the MiniMax account")
+            else:
+                _minimax_save_auth_state(auth_state)
 
 
 @_oauth_poller("xai")
@@ -511,18 +516,24 @@ def _xai_device_poller(session_id: str, sess: dict[str, Any]) -> None:
         if sess.get("cancelled"):
             sess["status"] = "cancelled"
             return
-        # set_active=False: persist without hijacking an existing active chat provider.
-        _save_xai_oauth_tokens(
-            tokens, discovery=discovery, auth_mode="oauth_device_code", set_active=False,
-            last_refresh=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        )
-        # Mirror `hermes auth add xai-oauth`: first credential may become active; never overwrite.
-        mark_provider_active_if_unset("xai-oauth")
-        # The singleton write is the source of truth (the pool load seeds it as the canonical
-        # ``device_code`` entry). Do NOT add a parallel ``manual:dashboard_*`` pool entry — it
-        # duplicates the single-use refresh token and triggers ``refresh_token_reused`` churn.
-        # An interactive login is an explicit re-enable, so clear any prior suppression.
-        unsuppress_credential_source("xai-oauth", "device_code")
+        if sess.get("add_another"):
+            from hermes_cli.auth_commands import append_oauth_account
+
+            creds = {"tokens": tokens, "last_refresh": datetime.now(UTC).isoformat().replace("+00:00", "Z")}
+            if not append_oauth_account("xai-oauth", creds):
+                raise RuntimeError("could not add the Grok account")
+        else:
+            # set_active=False: persist without hijacking an existing active chat provider.
+            _save_xai_oauth_tokens(
+                tokens, discovery=discovery, auth_mode="oauth_device_code", set_active=False,
+                last_refresh=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            )
+            # Mirror `hermes auth add xai-oauth`: first credential may become active; never overwrite.
+            mark_provider_active_if_unset("xai-oauth")
+            # The singleton write is the source of truth (the pool load seeds it as the canonical
+            # ``device_code`` entry). A second login is a separate manual entry, not a copy of this token.
+            # An interactive login is an explicit re-enable, so clear any prior suppression.
+            unsuppress_credential_source("xai-oauth", "device_code")
 
 
 def _sleep_unless_cancelled(sess: dict[str, Any], seconds: float) -> bool:

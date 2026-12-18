@@ -2018,6 +2018,7 @@ export const zhOverrides = {
       connected: '已连接',
       collapse: '收起',
       connectAnother: '连接其他提供方',
+      connectOneMore: '再连接一个账号',
       otherProviders: '其他提供方',
       disconnect: '断开连接',
       disconnectInTerminal: '断开连接（在终端中运行移除命令）',

@@ -31,6 +31,7 @@ const localSkin = ipcRenderer.sendSync('hermes:skin:local')
 const uiPreferencesSnapshot = ipcRenderer.sendSync('hermes:ui-preferences:snapshot')
 
 contextBridge.exposeInMainWorld('hermesDesktop', {
+  teamPulse: () => ipcRenderer.invoke('hermes:team-pulse'),
   glassSupported: translucencySupport?.glass === true,
   translucencySupported: translucencySupport?.translucency === true,
   // Launch-flag fact: the app was started with --local, so the renderer may

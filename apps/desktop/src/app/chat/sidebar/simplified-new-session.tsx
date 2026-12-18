@@ -172,6 +172,18 @@ export function SimplifiedNewSession({
     setOpen(next)
   }
 
+  function openAgent(agent: Parameters<typeof startSimplifiedAgentSession>[0]) {
+    // The portal host can stack a tab. Without that callback (tests, older
+    // hosts) keep the fresh-draft path, which replaces the open chat.
+    if (onSplit) {
+      onSplit('center', { ...newSessionSplitTarget(agent), freshTab: true })
+
+      return
+    }
+
+    startSimplifiedAgentSession(agent)
+  }
+
   /** The row's command. Answers whether it opened a chat, so the keyboard shortcut falls back to the
    *  shell's own fresh draft when this row has nothing to start (see the claim below). */
   function request(): boolean {
@@ -180,7 +192,7 @@ export function SimplifiedNewSession({
 
     if (selected) {
       recordIaAction('ia.new_session.specific')
-      startSimplifiedAgentSession(selected)
+      openAgent(selected)
 
       return true
     }
@@ -202,10 +214,10 @@ export function SimplifiedNewSession({
 
     if (agent) {
       recordIaAction('ia.new_session.specific')
-      startSimplifiedAgentSession(agent)
+      openAgent(agent)
     } else {
       recordIaAction('ia.new_session.default')
-      startSimplifiedAgentSession({ connectionId: owner, profile: defaultProfile })
+      openAgent({ connectionId: owner, profile: defaultProfile })
     }
   }
 

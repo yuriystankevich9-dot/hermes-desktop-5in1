@@ -1256,7 +1256,13 @@ if (INSTALL_STAMP) {
 
 const DESKTOP_PROFILE_CONFIG_PATH: string = path.join(app.getPath('userData'), 'active-profile.json')
 
+import { pulseSnapshot } from './team-pulse'
 const HERMES_HOME: string = resolveMainHermesHome(app.getPath('home'))
+ipcMain.handle('hermes:team-pulse', event => {
+  const win = BrowserWindow.fromWebContents(event.sender)
+  if (!win || win.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame) return null
+  try { return pulseSnapshot(HERMES_HOME) } catch { return null }
+})
 
 // #77311: `desktop.electron_flags` and the renderer heap ceiling
 // (`desktop.renderer_max_old_space_mb`) used to reach Chromium only through

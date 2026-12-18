@@ -131,6 +131,12 @@ async def prepare_model(authority, live, payload, prepared):
         frozen['model'].update(api_key=None, api_key_from=list(source))
     elif 'api_key' not in frozen['model']:
         frozen['model'].pop('api_key_from', None)
+    # The row's pooled login. Absent on a plain pick, so a later unpinned switch leaves the pool.
+    account = str(payload.get('account') or '').strip()
+    if account:
+        frozen['model']['pinned_account'] = account
+    else:
+        frozen['model'].pop('pinned_account', None)
     # Creation identity (request_json) remains immutable; runtime selection lives in the policy.
     policy = replace(old, model=result.new_model, config_json=json.dumps(frozen))
     secrets = recover_config_secrets(authority, old) if old.config_secret_ref else {}

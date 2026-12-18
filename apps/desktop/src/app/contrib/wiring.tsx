@@ -101,7 +101,6 @@ import { useHudHandoff } from '../hud/handoff'
 import { ModelPickerOverlay } from '../model-picker-overlay'
 import { ModelVisibilityOverlay } from '../model-visibility-overlay'
 import {
-  mainChatOccupied,
   openSession,
   openSessionFromPicker,
   type OpenSessionNavigate,
@@ -707,16 +706,16 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   // workspace; an explicit worktree path also drills the sidebar into that
   // project so the new lane is visible.
   //
-  // `openTab` is the sidebar "+" behavior: once a chat is loaded, stack a new
-  // tab instead of replacing it (see mainChatOccupied). The composer's
-  // "branch off into a new worktree" flow keeps the fresh-draft path — it
-  // prefills the MAIN composer right after, so it has to own that surface.
+  // The sidebar "+" appends a tab — a new session never replaces a loaded
+  // chat's tab, empty or not. The composer's "branch off into a new worktree"
+  // flow keeps the fresh-draft path — it prefills the MAIN composer right
+  // after, so it has to own that surface.
   const startSessionInWorkspace = useCallback(
     (path: null | string, options?: { openTab?: boolean; owner?: AgentProfileRoute }) => {
       const owner = options?.owner
       setWorkspaceScope('sessions')
 
-      if (options?.openTab && mainChatOccupied(activeSessionIdRef.current, $selectedStoredSessionId.get())) {
+      if (options?.openTab) {
         void openNewSessionTile('center', {
           cwd: path,
           listed: false,
@@ -1083,7 +1082,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     archiveSelectedSession,
     openNewSessionTab,
     requestGateway,
-    startFreshSession: startFreshSessionDraft,
+    startFreshSession: openNewSessionTab,
     toggleCommandCenter,
     toggleSelectedPin
   })
@@ -1153,7 +1152,19 @@ export function ContribWiring({ children }: { children: ReactNode }) {
       setCronFocusJobId(jobId)
       navigate(CRON_ROUTE)
     },
-    onNavigate: selectSidebarItem,
+    onNavigate: item => {
+      // The sidebar's New session button APPENDS a tab at the end of the
+      // strip and activates it — it never replaces the tab (or a draft) that
+      // is already open.
+      if (item.action === 'new-session') {
+        setWorkspaceScope('sessions')
+        openNewSessionTab()
+
+        return
+      }
+
+      selectSidebarItem(item)
+    },
     onNewSessionInWorkspace: (path, owner) => startSessionInWorkspace(path, { openTab: true, owner }),
     onNewSessionSplit: (dir, opts) =>
       // A CENTER drop or occupied-main "+" stacks a fresh TAB: the tab-strip
@@ -1169,10 +1180,15 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     onReload: reloadFromMessage,
     onRemoveAttachment: id => void composer.removeAttachment(id),
     onRestoreToMessage: restoreToMessage,
-    // Already on screen (open tile, or the main session)? Jump to its tab;
-    // otherwise load it into main. Same owner-aware door every other session
-    // link uses (openStoredSession).
-    onResumeSession: openStoredSession,
+    // A plain sidebar click opens the chat in a TAB: already on screen (open
+    // tile, or the main session)? Jump to its tab without moving it; otherwise
+    // append a new tab at the end of the strip. Never replaces another tab.
+    onResumeSession: (sessionId, session) => {
+      openSession(sessionId, navigate, 'tab', {
+        ownerRoute: sessionOwnerRouteFromRow(session),
+        workspaceMode: 'sessions'
+      })
+    },
     onRetryResume: sessionId => retryManualRouteResume(resumeSession, sessionId),
     onSteer: steerPrompt,
     onStartVoiceChat: said => createBackendSessionForSend(said, { voiceChat: said }),

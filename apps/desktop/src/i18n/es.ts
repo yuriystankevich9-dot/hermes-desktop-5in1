@@ -2386,6 +2386,7 @@ export const esOverrides = {
       connected: 'Conectado',
       collapse: 'Contraer',
       connectAnother: 'Conectar otro proveedor',
+      connectOneMore: 'Conectar otra cuenta',
       otherProviders: 'Otros proveedores',
       disconnect: 'Desconectar',
       disconnectInTerminal: 'Desconectar (ejecuta el comando de eliminación en el terminal)',

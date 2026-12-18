@@ -1674,6 +1674,7 @@ export const zhHantSettings = {
       connected: '已連線',
       collapse: '收合',
       connectAnother: '連結其他提供方',
+      connectOneMore: '再連結一個帳號',
       otherProviders: '其他提供方',
       removeConfirm: provider => `移除 ${provider}？`,
       removeKeyManaged: provider => `${provider} 由 API 金鑰設定。請從 API Keys 中移除。`,

@@ -604,6 +604,7 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
         primary_provider = requested_provider or (cfg_model.get("provider") if isinstance(cfg_model, dict) else None)
         resolution.runtime["_fallback_notice"] = pre_agent_fallback_notice(
             primary_provider, model, resolution.runtime.get("provider"), resolution.selected_model)
+        _apply_pinned_account(model_override, resolution.runtime)
         return resolution.selected_model, resolution.runtime
     from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
     alias = str(requested_provider or "").strip().lower() in LLAMACPP_ALIASES
@@ -618,7 +619,21 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
     resolution.runtime.update({k: v for k, v in overrides.items() if v})
     if any(overrides.values()):
         _rederive_per_model_route(model, resolution.runtime)
+    _apply_pinned_account(model_override, resolution.runtime)
     return model, resolution.runtime
+
+
+def _apply_pinned_account(model_override, runtime: dict) -> None:
+    """A picked login stays on that login. The stored key is replaced with the pool's current token."""
+    account = str(model_override.get("account") or "").strip() if isinstance(model_override, dict) else ""
+    if not account:
+        return
+    from hermes_cli.inventory import pool_key_for_identity
+
+    key = pool_key_for_identity(str(runtime.get("provider") or model_override.get("provider") or ""), account)
+    if key:
+        runtime["api_key"] = key
+    runtime["_pinned_account"] = account
 
 
 def _rederive_per_model_route(model: str, runtime: dict) -> None:
@@ -681,6 +696,7 @@ def _make_agent(
     system_prompt = _startup_system_prompt(cfg, session_id or key)
     model, runtime = _resolve_agent_model_runtime(model_override, provider_override)
     fallback_notice = runtime.pop("_fallback_notice", None)
+    pinned_account = runtime.pop("_pinned_account", None)
     _pr = _load_provider_routing()
     platform = _resolve_agent_platform(platform_override)
     ignore_rules = is_truthy_value(os.environ.get("HERMES_IGNORE_RULES"))
@@ -725,6 +741,8 @@ def _make_agent(
     if fallback_notice:
         # Emitted once at the start of the next turn via _emit_pending_fallback_notice -> status_callback.
         agent._pending_fallback_notice = fallback_notice
+    if pinned_account:
+        agent._pinned_account = pinned_account
     return agent
 
 

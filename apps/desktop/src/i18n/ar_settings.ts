@@ -1093,6 +1093,7 @@ export const arSettings = {
       connected: 'متصل',
       collapse: 'طي',
       connectAnother: 'ربط مزود آخر',
+      connectOneMore: 'ربط حساب آخر',
       otherProviders: 'مزودون آخرون',
       disconnect: 'قطع الاتصال',
       disconnectInTerminal: 'قطع الاتصال (يشغّل أمر الإزالة في الطرفية)',

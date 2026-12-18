@@ -1099,7 +1099,7 @@ export async function startProviderOAuth(provider: OAuthProvider, ctx: Onboardin
   const account = attempt?.phase === 'requested' && attempt.provider === provider.id ? attempt.account : null
   endCliAttempt()
 
-  if (provider.flow === 'external') {
+  if (provider.flow === 'external' && account !== 'new') {
     // Its CLI is not installed where Hermes runs: stop at the pick with the install sentence, nothing saved.
     if (provider.cli_missing) {
       setFlow({ status: 'error', provider, message: provider.cli_missing })
@@ -1121,7 +1121,7 @@ export async function startProviderOAuth(provider: OAuthProvider, ctx: Onboardin
   setFlow({ status: 'starting', provider })
 
   try {
-    const start = await startOAuthLogin(provider.id, ctx.scope)
+    const start = await startOAuthLogin(provider.id, ctx.scope, account === 'new' ? 'new' : undefined)
 
     if (generation !== flowGeneration) {
       void cancelOAuthSession(start.session_id, ctx.scope).catch(() => undefined)

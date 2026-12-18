@@ -5,7 +5,6 @@ import { $workspaceMode, $workspaceNewSessionTarget, $workspaceOwnerKey } from '
 import { type AgentProfileRoute, normalizeProfileKey } from '@/store/profile'
 
 import type { NewSessionSplitHandler } from './new-session-drag'
-import { frontUntouchedDraftTab } from './reuse-draft-tab'
 
 type OpenNewSessionTile = ReturnType<typeof useSessionActions>['openNewSessionTile']
 type TabTarget = Parameters<NewSessionSplitHandler>[1]
@@ -63,9 +62,9 @@ function singleFlight(key: string, create: () => Promise<void>): void {
  * the workspace zone) WITHOUT polluting the session list. Created
  * `listed: false`, so each new tab's in-memory session stays out of the
  * sidebar until its first message persists a turn and a refresh surfaces it —
- * Cursor-style. Several may be open, but only one blank: an untouched draft
- * (main or a tab) of the default owner is fronted instead of minting a
- * twin, and so is a draft still being created (#145594).
+ * Cursor-style. EVERY action appends its own tab, even while another draft is
+ * pending or an untouched blank tab is open — a new session never replaces
+ * the tab you were typing in.
  *
  * Bot Mode aims the "+" at the selected bot's own profile. Anything short of
  * an exact route — a group chat's `blocked` target, an orphaned roster row —
@@ -91,11 +90,19 @@ export function openNewSessionTab(openNewSessionTile: OpenNewSessionTile): void 
     return
   }
 
-  if (pendingCreates.has(DEFAULT_TAB_KEY) || frontUntouchedDraftTab()) {
-    return
-  }
+  // Always mint a new tab; the pending set only drives the "+" busy glyph,
+  // it never swallows a click.
+  const create = openNewSessionTile('center', { listed: false })
 
-  singleFlight(DEFAULT_TAB_KEY, () => openNewSessionTile('center', { listed: false }))
+  pendingCreates.set(DEFAULT_TAB_KEY, create)
+  $pendingNewSessionTabs.set(new Set(pendingCreates.keys()))
+
+  void create.finally(() => {
+    if (pendingCreates.get(DEFAULT_TAB_KEY) === create) {
+      pendingCreates.delete(DEFAULT_TAB_KEY)
+      $pendingNewSessionTabs.set(new Set(pendingCreates.keys()))
+    }
+  })
 }
 
 /**
@@ -108,13 +115,17 @@ export function openNewSessionTab(openNewSessionTile: OpenNewSessionTile): void 
  * claim (a phantom "New chat" row), and folderless projects of one agent share a key.
  */
 export function openNewSessionTabFor(openNewSessionTile: OpenNewSessionTile, target?: TabTarget): void {
-  const create = () => openNewSessionTile('center', { ...target, listed: false })
+  const { freshTab, ...rest } = target ?? {}
+  const create = () => openNewSessionTile('center', { ...rest, listed: false })
 
-  if (target?.claimPendingProject) {
+  // A project "+" and the ordinary New chat button each mint their own tab.
+  // Other "+" actions stay single-flight so a second click during a slow
+  // session.create does not open a twin.
+  if (rest.claimPendingProject || freshTab) {
     void create()
 
     return
   }
 
-  singleFlight(newSessionTabKey(target), create)
+  singleFlight(newSessionTabKey(rest), create)
 }

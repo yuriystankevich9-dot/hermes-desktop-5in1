@@ -155,7 +155,7 @@ beforeEach(async () => {
   window.hermesDesktop = { profile: { setDefault: async (route: DesktopProfileRoute) => route } } as never
   vi.mocked(requestGatewayForAgent).mockReset()
   await setDefaultProfile(OLD)
-  // Main shows a loaded conversation, so the "+" has no blank main to front.
+  // Start with an existing conversation in the main tab.
   session.$selectedStoredSessionId.set('loaded-chat')
   session.setActiveSessionId('existing-runtime')
 })
@@ -166,21 +166,25 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-describe('the registered New session "+" action (#145594)', () => {
-  it('fronts a blank main instead of creating a session', async () => {
+describe('the registered New session "+" action', () => {
+  it('creates separate tabs even when main is blank', async () => {
     session.$selectedStoredSessionId.set(null)
     session.setActiveSessionId(null)
+    const releases = holdCreates()
     const plus = mountPlus()
 
     plus()
     plus()
     plus()
     await flush()
+    await act(async () => releases.forEach(release => release()))
+    await flush()
 
-    expect(creates()).toHaveLength(0)
+    expect(creates()).toHaveLength(3)
+    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['draft-1', 'draft-2', 'draft-3'])
   })
 
-  it('keeps a still-pending create single-flight: repeated clicks land on that one draft', async () => {
+  it('creates a separate draft for each click while another create is pending', async () => {
     const releases = holdCreates()
     const plus = mountPlus()
 
@@ -192,13 +196,8 @@ describe('the registered New session "+" action (#145594)', () => {
     await act(async () => releases.forEach(release => release()))
     await flush()
 
-    expect(creates()).toHaveLength(1)
-    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['draft-1'])
-
-    // Settled: the draft is now a real blank tab, and "+" keeps fronting it.
-    plus()
-    await flush()
-    expect(creates()).toHaveLength(1)
+    expect(creates()).toHaveLength(3)
+    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['draft-1', 'draft-2', 'draft-3'])
   })
 
   it('a failed create does not latch the "+" shut', async () => {
@@ -241,10 +240,19 @@ describe('the registered New session "+" action (#145594)', () => {
     // The old owner's draft is left intact, not re-homed.
     expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['old-draft', 'new-draft'])
 
-    // Same owner as the default again: the blank draft is fronted, not duplicated.
+    vi.mocked(requestGatewayForAgent).mockResolvedValueOnce({
+      session_id: 'rt-another',
+      stored_session_id: 'another-draft',
+      info: {}
+    })
     plus()
     await flush()
-    expect(creates()).toHaveLength(2)
+    expect(creates()).toHaveLength(3)
+    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual([
+      'old-draft',
+      'new-draft',
+      'another-draft'
+    ])
   })
 })
 

@@ -57,6 +57,13 @@ afterEach(() => {
   $updateOverlayOpen.set(false)
 })
 
+it('places the model stack directly above the notifications footer', () => {
+  mount()
+  const panel = screen.getByRole('region', {name:'Активность моделей'})
+  expect(panel.nextElementSibling?.classList.contains('portal-rail-foot')).toBe(true)
+  expect([...panel.querySelectorAll('[data-pulse-card]')].map(el=>el.getAttribute('data-pulse-card')).slice(0,3)).toEqual(['Astra','Sol','Luna'])
+})
+
 /** A page that owns a sidebar panel (Agents, Schedules, Settings) is on screen. */
 function PanelPage() {
   usePageSidebarOpen()

@@ -169,6 +169,9 @@ test('composer branch and model switch become canonical prepared mutations with 
 
 test('/model with --provider becomes the same canonical model mutation the CLI and ACP send', () => {
   expect(slashMutation('/model gpt-5 --provider openai')).toEqual({ operation: 'model', payload: { model: 'gpt-5', provider: 'openai' } })
+  expect(slashMutation('/model gpt-5 --account codex:a:b --provider openai-codex')).toEqual({ operation: 'model', payload: { model: 'gpt-5', provider: 'openai-codex', account: 'codex:a:b' } })
+  expect(slashMutation('/model gpt-5 --provider openai-codex --account codex:a:b --session')).toEqual({ operation: 'model', payload: { model: 'gpt-5', provider: 'openai-codex', account: 'codex:a:b' } })
+  expect(slashMutation('/model gpt-5 --account --provider openai')).toBeNull()
   expect(slashMutation('/model gpt-5 --provider openai --session')).toEqual({ operation: 'model', payload: { model: 'gpt-5', provider: 'openai' } })
   expect(slashMutation('/model gpt-5 --session --provider openai')).toEqual({ operation: 'model', payload: { model: 'gpt-5', provider: 'openai' } })
   expect(slashMutation('/model gpt-5 --session')).toEqual({ operation: 'model', payload: { model: 'gpt-5' } })
@@ -238,10 +241,10 @@ test('the composer model picker travels as the canonical model mutation, not an 
   const protocol = new CanonicalDesktopProtocol()
   protocol.result('session.resume', { session_id: 's' }, { session_id: 's', revision: 3, execution_generation: 2 })
 
-  for (const value of ['gpt-5 --provider openrouter', 'gpt-5 --provider openrouter --session']) {
+  for (const value of ['gpt-5 --provider openrouter', 'gpt-5 --provider openrouter --session', 'gpt-5 --provider openai-codex --account codex:a:b']) {
     const pick = protocol.prepare('config.set', { session_id: 's', key: 'model', value })
     expect(protocol.wire('config.set', pick)).toBe('session.mutate')
-    expect(pick).toEqual({ session_id: 's', request_id: expect.any(String), expected_revision: 3, expected_generation: 2, operation: 'model', payload: { model: 'gpt-5', provider: 'openrouter' } })
+    expect(pick).toEqual({ session_id: 's', request_id: expect.any(String), expected_revision: 3, expected_generation: 2, operation: 'model', payload: { model: 'gpt-5', provider: value.includes('openai-codex') ? 'openai-codex' : 'openrouter', ...(value.includes('--account') ? { account: 'codex:a:b' } : {}) } })
     expect(protocol.result('config.set', pick, { session_id: 's', revision: 4, operation: 'model', model: 'gpt-5', provider: 'openrouter' })).toMatchObject({ ok: true, model: 'gpt-5' })
     protocol.result('session.resume', { session_id: 's' }, { session_id: 's', revision: 3, execution_generation: 2 })
   }
@@ -249,6 +252,18 @@ test('the composer model picker travels as the canonical model mutation, not an 
   // Other preferences, and model flags the mutation has no field for, keep their own route.
   expect(protocol.wire('config.set', protocol.prepare('config.set', { session_id: 's', key: 'busy', value: 'queue' }))).toBe('config.set')
   expect(protocol.wire('config.set', protocol.prepare('config.set', { session_id: 's', key: 'model', value: 'gpt-5 --global' }))).toBe('config.set')
+})
+
+test('the composer routes the exact Basalt model name containing spaces', () => {
+  const protocol = new CanonicalDesktopProtocol()
+  protocol.result('session.resume', { session_id: 's' }, { session_id: 's', revision: 3, execution_generation: 2 })
+  for (const suffix of ['', ' --session']) {
+    const pick = protocol.prepare('config.set', { session_id: 's', key: 'model', value: `Inkling 2 Mini --provider basalt${suffix}` })
+    expect(protocol.wire('config.set', pick)).toBe('session.mutate')
+    expect(pick).toMatchObject({ operation: 'model', payload: { model: 'Inkling 2 Mini', provider: 'basalt' } })
+  }
+  const unsupported = protocol.prepare('config.set', { session_id: 's', key: 'model', value: 'Inkling 2 Mini --global --provider basalt' })
+  expect(protocol.wire('config.set', unsupported)).toBe('config.set')
 })
 
 test('a message-level branch carries its durable boundary row; a whole-chat branch copies everything', () => {

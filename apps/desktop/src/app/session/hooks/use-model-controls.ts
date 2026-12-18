@@ -55,6 +55,20 @@ import {
 } from './model-pick-ledger'
 import { monotonicRevision } from './use-message-stream/utils'
 
+let pinnedModelAccount = ''
+
+/** The next model pick uses this pooled login. Empty clears it. */
+export function pinNextModelAccount(accountId: string) {
+  pinnedModelAccount = accountId
+}
+
+function takePinnedModelAccount() {
+  const accountId = pinnedModelAccount
+  pinnedModelAccount = ''
+
+  return accountId
+}
+
 interface ModelControlsOptions {
   cacheOwnerConnectionId?: string
   cacheProfile?: string
@@ -441,6 +455,7 @@ export function useModelControls({
   // busy primary turn.
   const selectModel = useCallback(
     async (selection: ModelSelection): Promise<boolean> => {
+      const pinnedAccount = takePinnedModelAccount()
       const primaryRuntimeId = $activeSessionId.get()
       const liveSessionId = 'sessionId' in selection ? (selection.sessionId ?? null) : primaryRuntimeId
       const touchesPrimary = !liveSessionId || liveSessionId === primaryRuntimeId
@@ -663,7 +678,7 @@ export function useModelControls({
         requestGateway<ModelSwitchResponse>('config.set', {
           session_id: liveSessionId,
           key: 'model',
-          value: `${selection.model} --provider ${selection.provider}${scope}`,
+          value: `${selection.model} --provider ${selection.provider}${pinnedAccount ? ` --account ${pinnedAccount}` : ''}${scope}`,
           ...(confirmExpensiveModel ? { confirm_expensive_model: true } : {})
         })
 

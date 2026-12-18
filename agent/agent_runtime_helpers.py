@@ -592,6 +592,8 @@ def recover_with_credential_pool(
 
     def _rotate_and_swap(default_status: int, label: str, *, bench: bool = False) -> bool:
         """Rotate away from the failed credential; True when a new entry was swapped in."""
+        if getattr(agent, "_pinned_account", None):
+            return False
         rotate_status = status_code if status_code is not None else default_status
         kwargs = {
             "status_code": rotate_status,

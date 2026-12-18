@@ -1461,6 +1461,7 @@ export const ruOverrides = {
       connected: 'Подключено',
       collapse: 'Свернуть',
       connectAnother: 'Подключить другой провайдер',
+      connectOneMore: 'Подключить ещё одного',
       otherProviders: 'Другие провайдеры',
       disconnect: 'Отключить',
       disconnectInTerminal: 'Отключить (выполнит команду удаления в терминале)',

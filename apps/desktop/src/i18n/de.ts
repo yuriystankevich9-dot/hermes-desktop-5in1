@@ -2397,6 +2397,7 @@ export const deOverrides = {
       connected: 'Verbunden',
       collapse: 'Einklappen',
       connectAnother: 'Weiteren Provider verbinden',
+      connectOneMore: 'Weiteres Konto verbinden',
       otherProviders: 'Weitere Provider',
       disconnect: 'Trennen',
       disconnectInTerminal: 'Trennen (führt den Entfernungsbefehl im Terminal aus)',

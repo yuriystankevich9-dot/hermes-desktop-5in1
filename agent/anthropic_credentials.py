@@ -949,6 +949,35 @@ def _generate_pkce() -> tuple:
     return verifier, challenge
 
 
+def begin_hermes_oauth_login() -> dict[str, str]:
+    """Browser URL plus the PKCE secrets the dashboard paste step must keep."""
+    from urllib.parse import urlencode
+
+    verifier, challenge = _generate_pkce()
+    oauth_state = secrets.token_urlsafe(32)
+    params = {
+        "code": "true", "client_id": _OAUTH_CLIENT_ID, "response_type": "code", "redirect_uri": _OAUTH_REDIRECT_URI,
+        "scope": _OAUTH_SCOPES, "code_challenge": challenge, "code_challenge_method": "S256", "state": oauth_state,
+    }
+    return {"auth_url": f"https://claude.ai/oauth/authorize?{urlencode(params)}", "verifier": verifier, "state": oauth_state}
+
+
+def finish_hermes_oauth_login(auth_code: str, *, verifier: str, expected_state: str) -> Optional[dict[str, Any]]:
+    """Exchange a pasted Claude code. Returns None when the state does not match."""
+    splits = (auth_code or "").strip().split("#")
+    code, received_state = splits[0], (splits[1] if len(splits) > 1 else "")
+    if not code or received_state != expected_state:
+        return None
+    exchange_data = json.dumps({
+        "grant_type": "authorization_code", "client_id": _OAUTH_CLIENT_ID, "code": code, "state": received_state,
+        "redirect_uri": _OAUTH_REDIRECT_URI, "code_verifier": verifier,
+    }).encode()
+    result = _post_oauth_token(exchange_data, content_type="application/json", timeout=15, what="exchange")
+    if not isinstance(result, dict) or not result.get("access_token"):
+        return None
+    return _oauth_token_state(result)
+
+
 def run_hermes_oauth_login_pure() -> Optional[dict[str, Any]]:
     """Run Hermes-native OAuth PKCE flow and return credential state."""
     import webbrowser

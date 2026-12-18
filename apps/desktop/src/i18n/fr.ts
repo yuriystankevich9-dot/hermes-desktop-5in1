@@ -2401,6 +2401,7 @@ export const frOverrides = {
       connected: 'Connecté',
       collapse: 'Réduire',
       connectAnother: 'Connecter un autre fournisseur',
+      connectOneMore: 'Connecter un autre compte',
       otherProviders: 'Autres fournisseurs',
       disconnect: 'Déconnecter',
       disconnectInTerminal: 'Déconnecter (exécute la commande de suppression dans le terminal)',

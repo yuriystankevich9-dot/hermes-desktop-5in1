@@ -773,6 +773,23 @@ def _save_private_json(target: Path, data: Any, *, fsync_dir: bool = False, **du
     atomic_json_write(target, data, mode=0o600, fsync_dir=fsync_dir, **dump_kwargs)
 
 
+OAUTH_ACCOUNT_SELECTIONS = "oauth_account_selections"
+
+
+def oauth_selected(provider):
+    """Account id chosen in the Desktop account rail, or None.
+
+    shortcut: reads auth.json on every call; upgrade: mtime cache if hot.
+    """
+    try:
+        store = json.loads(read_store_text(_auth_file_path()))
+        selected = store.get(OAUTH_ACCOUNT_SELECTIONS)
+        value = selected.get(provider) if isinstance(selected, dict) else None
+        return value if isinstance(value, str) and value.strip() else None
+    except Exception:
+        return None
+
+
 def _save_auth_store(auth_store: dict[str, Any], target_path: Optional[Path] = None) -> Path:
     """Atomically persist *auth_store* (0o600, parent tightened to 0o700) to the active store, or to
     an explicit *target_path* (e.g. the global-root write-through for rotating xAI OAuth grants)."""

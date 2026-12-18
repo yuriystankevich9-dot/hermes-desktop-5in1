@@ -375,6 +375,52 @@ _OAUTH_ADD_SPECS: dict[str, _OAuthAddSpec] = {
 }
 
 
+def append_oauth_account(provider: str, creds: dict) -> bool:
+    """Add one more pooled login. Leaves the first account and the active model alone."""
+    spec = _OAUTH_ADD_SPECS.get(provider)
+    if spec is None or not isinstance(creds, dict):
+        return False
+    try:
+        token = spec.token(creds)
+    except Exception:
+        return False
+    if not token:
+        return False
+    from agent.credential_pool import PooledCredential, label_from_token, load_pool
+
+    pool = load_pool(provider)
+    existing = list(pool.entries())
+    label = label_from_token(token, f"{provider}-oauth-{len(existing) + 1}")
+    entry = PooledCredential(
+        provider=provider, id=uuid.uuid4().hex[:6], label=label, auth_type=spec.auth_type, priority=0,
+        source=spec.source(creds) if callable(spec.source) else spec.source,
+        access_token=token, **spec.fields(creds, provider))
+    pool.add_entry(entry)
+    if provider == "openai-codex":
+        _warn_same_codex_account(token, existing)
+    return True
+
+
+def append_nous_account(state: dict) -> bool:
+    """Keep a second Nous login in the pool. Does not replace the signed-in singleton."""
+    if not isinstance(state, dict):
+        return False
+    token = str(state.get("access_token") or "").strip()
+    if not token:
+        return False
+    from agent.credential_pool import PooledCredential, label_from_token, load_pool
+
+    pool = load_pool("nous")
+    existing = list(pool.entries())
+    pool.add_entry(PooledCredential(
+        provider="nous", id=uuid.uuid4().hex[:6],
+        label=label_from_token(token, f"nous-oauth-{len(existing) + 1}"),
+        auth_type=AUTH_TYPE_OAUTH, priority=0, source="manual:nous_device",
+        access_token=token, refresh_token=state.get("refresh_token"),
+        base_url=state.get("inference_base_url")))
+    return True
+
+
 def _ask(prompt: str, reader: Callable[[str], str] | None = None) -> str | None:
     """Stripped answer from *reader* (default ``input``); None when the user hits EOF / Ctrl-C."""
     try:

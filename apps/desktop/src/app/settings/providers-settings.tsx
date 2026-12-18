@@ -707,6 +707,18 @@ function ConnectedProviderRow({
         <div className={cn(!redesign && 'px-3')}>
           <CliLoginAccounts profile={profile} provider={provider} />
         </div>
+      ) : ['openai-codex', 'xai-oauth', 'nous', 'minimax-oauth', 'anthropic', 'qwen-oauth'].includes(provider.id) ? (
+        <div className={cn(!redesign && 'px-3 pb-2')}>
+          <Button
+            data-slot="connect-another-account"
+            onClick={() => startManualProviderOAuth(provider.id, profile, 'new')}
+            size="sm"
+            type="button"
+            variant="ghost"
+          >
+            {copy.connectOneMore}
+          </Button>
+        </div>
       ) : null}
     </div>
   )

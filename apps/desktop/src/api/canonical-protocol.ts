@@ -84,20 +84,41 @@ export function slashMutation(command: string): { operation: string; payload: Re
   return { operation: name, payload: arg ? { [field]: arg } : {} }
 }
 
-// The composer picker's `config.set key=model` value: `<model> --provider <id> [--session]`. The
-// canonical model mutation is always session-scoped policy (the authority never rewrites
-// config.yaml from it), so `--session` carries no extra meaning; any other flag has no canonical
-// field and stays on config.set for the authority to refuse explicitly.
-export function pickerModelMutation(value: unknown): { model: string; provider: string } | null {
-  const [model, ...flags] = String(value ?? '').trim().split(/\s+/)
-  const sessionOnly = flags.at(-1) === '--session'
-  const rest = sessionOnly ? flags.slice(0, -1) : flags
+// The composer picker's `config.set key=model` value:
+// `<model> --provider <id> [--account <id>] [--session]`. The canonical model mutation is always
+// session-scoped policy (the authority never rewrites config.yaml from it), so `--session` carries
+// no extra meaning. `--account` is the pooled login the row was picked from. Any other flag has no
+// canonical field and stays on config.set for the authority to refuse explicitly.
+export function pickerModelMutation(value: unknown): { model: string; provider: string; account?: string } | null {
+  const raw = String(value ?? '').trim().split(/\s+/)
+  let account = ''
+  const parts: string[] = []
 
-  if (!model || model.startsWith('-') || rest.length !== 2 || rest[0] !== '--provider' || !rest[1] || rest[1].startsWith('-')) {
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] !== '--account') {
+      parts.push(raw[i])
+      continue
+    }
+
+    const id = raw[i + 1]
+
+    if (!id || id.startsWith('-') || account) { return null }
+
+    account = id
+    i++
+  }
+
+  const end = parts.at(-1) === '--session' ? parts.length - 1 : parts.length
+  const provider = parts[end - 1]
+  const modelParts = parts.slice(0, end - 2)
+
+  if (end < 3 || parts[end - 2] !== '--provider' || !provider || provider.startsWith('-') || !modelParts.length || modelParts.some(part => part.startsWith('-'))) {
     return null
   }
 
-  return { model, provider: rest[1] }
+  const pick = { model: modelParts.join(' '), provider }
+
+  return account ? { ...pick, account } : pick
 }
 
 function mutationSummary(operation: string, value: Record<string, unknown>): string {

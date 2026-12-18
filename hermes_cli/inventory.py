@@ -378,6 +378,38 @@ def _usage_fetch_mode(slug: str) -> str:
     return account_usage_policy(slug)["fetch_mode"]
 
 
+def _account_row_label(entry) -> str:
+    """Name the picker shows: the email from the token, else a label the user can recognize."""
+    from agent.credential_pool import label_from_token
+
+    token = str(getattr(entry, "access_token", "") or "")
+    guessed = label_from_token(token, "") if token else ""
+    stored = str(getattr(entry, "label", "") or "").strip()
+    if "@" in guessed:
+        return guessed
+    if stored and stored not in {"", "device_code", "manual"} and "oauth-" not in stored:
+        return stored
+    return guessed or stored
+
+
+def pool_key_for_identity(provider: str, identity: str) -> str:
+    """Access token of the pooled login whose picker id is *identity*. Empty when it is gone."""
+    identity = str(identity or "").strip()
+    provider = str(provider or "").strip()
+    if not provider or not identity:
+        return ""
+    try:
+        from agent.account_usage_cache import _identity_id_for
+        from agent.credential_pool import load_pool
+
+        for entry in load_pool(provider).entries():
+            if _identity_id_for(provider, entry) == identity:
+                return str(getattr(entry, "runtime_api_key", None) or entry.access_token or "")
+    except Exception:
+        return ""
+    return ""
+
+
 def _pool_usage_accounts(slug: str, wire_windows, account_resets_at,
                          entry_requests: list[dict]) -> Optional[list[dict]]:
     """Per-account usage rows for one pooled provider, or None when the pool cannot be read.
@@ -436,7 +468,7 @@ def _pool_usage_accounts(slug: str, wire_windows, account_resets_at,
         else:
             state = "ready"
         account_row = {
-            "id": identity_id, "label": str(entry.label or ""), "windows": windows,
+            "id": identity_id, "label": _account_row_label(entry), "windows": windows,
             "state": state, "resets_at": account_resets_at(snapshot, live_cooldown),
         }
         if dedupe_key in seen:

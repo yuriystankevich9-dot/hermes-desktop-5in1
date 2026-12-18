@@ -187,7 +187,13 @@ def finish(sess: dict[str, Any], tokens: dict[str, Any]) -> dict[str, Any]:
     error: Optional[Exception] = None
     try:
         with _profile_scope(sess.get("profile")):
-            meta = dict(on_complete(tokens) or {}) if callable(on_complete) else {}
+            if sess.get("add_another"):
+                from hermes_cli.auth_commands import append_oauth_account
+                if not append_oauth_account(str(sess.get("provider") or ""), tokens):
+                    raise RuntimeError("could not add another account")
+                meta = {}
+            else:
+                meta = dict(on_complete(tokens) or {}) if callable(on_complete) else {}
             from hermes_cli.auth import mark_provider_active_if_unset
 
             mark_provider_active_if_unset(sess["provider"])

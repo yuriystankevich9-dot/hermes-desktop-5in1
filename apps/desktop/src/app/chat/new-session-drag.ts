@@ -53,6 +53,8 @@ export type NewSessionSplitHandler = (
     route?: AgentProfileRoute | null
     /** Bind the create to the project row's armed New chat (`$pendingPortalProjectForNewChat`). */
     claimPendingProject?: boolean
+    /** Ordinary New chat: always append a tab, even while another create is pending. */
+    freshTab?: boolean
   }
 ) => void
 

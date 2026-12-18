@@ -317,6 +317,12 @@ def _apply_model_switch(
         current_base_url=current_base_url, current_api_key=current_api_key, is_global=persist_global,
         explicit_provider=explicit_provider, user_providers=user_provs,
         custom_providers=custom_provs)
+    account = str(getattr(parsed_flags, "account", "") or "")
+    if result.success and account:
+        from hermes_cli.inventory import pool_key_for_identity
+        pinned_key = pool_key_for_identity(result.target_provider, account)
+        if pinned_key:
+            result.api_key = pinned_key
     if not result.success:
         raise ValueError(result.error_message or "model switch failed")
     if persist_global:  # the exact plan, incl. conditional clears: still before any confirm or commit
@@ -341,6 +347,8 @@ def _apply_model_switch(
         if agent:
             # Provenance must exist before this transaction persists the switched runtime.
             _commit_agent_switch(sid, session, agent, result, current_model, restore_snapshot)
+            if account:
+                agent._pinned_account = account
     except Exception:
         if records_composer_override:
             if had_composer_profile:
@@ -354,7 +362,8 @@ def _apply_model_switch(
     if pin_session_override and isinstance(session, dict) and not one_turn:
         session["model_override"] = {
             "model": result.new_model, "provider": result.target_provider,
-            "base_url": result.base_url, "api_key": result.api_key, "api_mode": result.api_mode}
+            "base_url": result.base_url, "api_key": result.api_key, "api_mode": result.api_mode,
+            **({"account": account} if account else {})}
     if persist_global:
         from hermes_cli.model_switch import persist_model_selection
         persist_model_selection(result)

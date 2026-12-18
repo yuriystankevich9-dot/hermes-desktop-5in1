@@ -24,6 +24,7 @@ import {
 } from 'react'
 
 import { PlanLimitLine, UsageBasisLine, UsageMultiplierChip } from '@/components/model-picker'
+import { pinNextModelAccount } from '@/app/session/hooks/use-model-controls'
 import { ProviderStatusChip } from '@/components/provider-status-chip'
 import { PersistentUsageHeading } from '@/components/provider-usage-heading'
 import { Badge } from '@/components/ui/badge'
@@ -243,6 +244,14 @@ interface ModelCatalogMenuProps {
 interface ProviderGroup {
   families: ModelFamily[]
   provider: ModelOptionProvider
+}
+
+function accountIdOf(provider: ModelOptionProvider): string {
+  return typeof provider.accountId === 'string' ? provider.accountId : ''
+}
+
+function familyRowKey(provider: ModelOptionProvider, familyId: string): string {
+  return `${provider.slug}:${accountIdOf(provider)}:${familyId}`
 }
 
 function queryErrorMessage(error: unknown): null | string {
@@ -494,7 +503,15 @@ export function ModelCatalogMenu({
 
   const selectFamily = useSelectModelFamily({ controller, defaultEffort, recordRecent: portal, trackSelection })
 
+  const selectPinnedFamily = (family: ModelFamily, provider: ModelOptionProvider) => {
+    pinNextModelAccount(accountIdOf(provider))
+
+    return selectFamily(family, provider)
+  }
+
   const selectCustom = async (slug: string, provider: ModelOptionProvider) => {
+    pinNextModelAccount(accountIdOf(provider))
+
     if (!(await selectFamily({ fastId: null, id: slug }, provider))) {
       return
     }
@@ -514,16 +531,16 @@ export function ModelCatalogMenu({
     () => [
       ...favoriteRows.map(({ family, provider }): KbRow => ({
         family,
-        key: `${provider.slug}:${family.id}`,
+        key: familyRowKey(provider, family.id),
         kind: 'family',
         provider
       })),
       ...groups.flatMap(group =>
-        collapsedProviders.includes(group.provider.slug) && !search
+        collapsedProviders.includes(`${group.provider.slug}:${accountIdOf(group.provider)}`) && !search
           ? []
           : group.families.map((family): KbRow => ({
               family,
-              key: `${group.provider.slug}:${family.id}`,
+              key: familyRowKey(group.provider, family.id),
               kind: 'family',
               provider: group.provider
             }))
@@ -582,7 +599,7 @@ export function ModelCatalogMenu({
     }
 
     if (!rowIsCurrent(row)) {
-      void selectFamily(row.family, row.provider)
+      void selectPinnedFamily(row.family, row.provider)
     }
 
     closeMenu()
@@ -794,7 +811,7 @@ export function ModelCatalogMenu({
             <DropdownMenuGroup className="py-0.5">
               <DropdownMenuLabel className={catalogGroupLabel} data-model-picker-heading="true">{copy.favorites}</DropdownMenuLabel>
               {favoriteRows.map(({ family, provider }, index) => (
-                <Fragment key={`${provider.slug}:${family.id}`}>
+                <Fragment key={familyRowKey(provider, family.id)}>
                   {favoritesSpanProviders && favoriteRows[index - 1]?.provider.slug !== provider.slug ? (
                     <DropdownMenuLabel className={favoriteProviderLabel} data-model-picker-heading="subheading">
                       {providerDisplayName(provider.name)}
@@ -806,9 +823,9 @@ export function ModelCatalogMenu({
                     defaultEffort={defaultEffort}
                     family={family}
                     favorite
-                    kbProps={kbRowProps(`${provider.slug}:${family.id}`)}
+                    kbProps={kbRowProps(familyRowKey(provider, family.id))}
                     loadingModels={loadingModels}
-                    onSelect={selectFamily}
+                    onSelect={selectPinnedFamily}
                     onSubOpenChange={handleSubOpenChange}
                     provider={provider}
                     search={search}
@@ -819,16 +836,17 @@ export function ModelCatalogMenu({
           ) : null}
           {groups.map(group => {
             const slug = group.provider.slug
+            const collapseKey = `${slug}:${accountIdOf(group.provider)}`
 
             // Collapsed when the user stored it (and not while searching, which
             // spans every model regardless of collapse state).
-            const collapsed = collapsedProviders.includes(slug) && !search
+            const collapsed = collapsedProviders.includes(collapseKey) && !search
 
             return (
-              <DropdownMenuGroup className="py-0.5" key={slug}>
+              <DropdownMenuGroup className="py-0.5" key={collapseKey}>
                 <CatalogGroupHeading
                   collapsed={collapsed}
-                  onToggle={() => toggleCollapsedProvider(slug)}
+                  onToggle={() => toggleCollapsedProvider(collapseKey)}
                   provider={group.provider}
                   search={search}
                 />
@@ -839,7 +857,7 @@ export function ModelCatalogMenu({
                 {!collapsed && !search ? <GroupUsageBasis group={group} /> : null}
                 {!collapsed &&
                   group.families.map((family, familyIdx) => (
-                    <Fragment key={`${group.provider.slug}:${family.id}`}>
+                    <Fragment key={familyRowKey(group.provider, family.id)}>
                       {!search && sectionTitle(group, familyIdx, copyPicker) ? (
                         <DropdownMenuLabel className="px-2 pb-0.5 pt-1.5 text-[0.6rem] font-medium uppercase tracking-wide text-(--ui-text-tertiary)" data-model-picker-heading="true">
                           {sectionTitle(group, familyIdx, copyPicker)}
@@ -851,9 +869,9 @@ export function ModelCatalogMenu({
                         defaultEffort={defaultEffort}
                         family={family}
                         favorite={favoriteSet.has(favoriteModelKey(group.provider.slug, family.id))}
-                        kbProps={kbRowProps(`${group.provider.slug}:${family.id}`)}
+                        kbProps={kbRowProps(familyRowKey(group.provider, family.id))}
                         loadingModels={loadingModels}
-                        onSelect={selectFamily}
+                        onSelect={selectPinnedFamily}
                         onSubOpenChange={handleSubOpenChange}
                         provider={group.provider}
                         search={search}
@@ -1450,7 +1468,20 @@ function groupModels(
     )
 
     if (families.length > 0) {
-      groups.push({ families, provider })
+      const accounts = (provider.usage?.accounts ?? []).filter(account => account.id)
+
+      if (accounts.length < 2) {
+        groups.push({ families, provider })
+      } else {
+        accounts.forEach((account, index) => {
+          const label = account.label?.trim() || String(index + 1)
+
+          groups.push({
+            families,
+            provider: { ...provider, accountId: account.id, name: `${provider.name} · ${label}` }
+          })
+        })
+      }
     }
   }
 

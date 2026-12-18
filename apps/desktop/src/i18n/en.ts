@@ -1955,6 +1955,7 @@ export const en: Translations = {
       connected: 'Connected',
       collapse: 'Collapse',
       connectAnother: 'Connect another provider',
+      connectOneMore: 'Connect another account',
       otherProviders: 'Other providers',
       disconnect: 'Disconnect',
       disconnectInTerminal: 'Disconnect (runs the removal command in the terminal)',

@@ -288,8 +288,14 @@ def _codex_full_login_worker(session_id: str) -> None:
         with _profile_scope(session_profile), _oauth_sessions_lock:
             if _codex_cancelled(sess, session_id, " before token save"):
                 return
-            _save_codex_tokens(tokens, set_active=False)
-            mark_provider_active_if_unset("openai-codex")
+            if sess.get("add_another"):
+                from hermes_cli.auth_commands import append_oauth_account
+
+                if not append_oauth_account("openai-codex", {"tokens": tokens}):
+                    raise RuntimeError("could not add the ChatGPT account")
+            else:
+                _save_codex_tokens(tokens, set_active=False)
+                mark_provider_active_if_unset("openai-codex")
             sess["status"] = "approved"
         _log.info("oauth/device: openai-codex login completed (session=%s)", session_id)
     except Exception as e:
@@ -437,6 +443,7 @@ async def _start_nous_device_code(profile: Optional[str]) -> dict[str, Any]:
         # Config + auth store only, so the light contextvar scope -- never ``_profile_scope``,
         # whose process-global lock would be held across the whole wait.
         scope=lambda: _config_profile_scope(_oauth_profile_name(profile)),
+        on_account=_save_nous_account(sess),
     )
     try:
         first = await _httpx_call(lambda _client: next(gen))
@@ -824,6 +831,51 @@ async def disconnect_oauth_provider(
 # Sessions are in-memory (single-process), expire after 15 min, GC'd on /start.
 
 
+def _save_nous_account(sess: dict[str, Any]):
+    """Append when the button asked for another account; otherwise keep the singleton login."""
+    def _save(state: dict) -> None:
+        if sess.get("add_another"):
+            from hermes_cli.auth_commands import append_nous_account
+            if not append_nous_account(state):
+                raise RuntimeError("could not add the Nous account")
+            return
+        from hermes_cli import anon_auth
+        anon_auth.persist_nous_credentials(state)
+    return _save
+
+
+async def _start_anthropic_add(profile: Optional[str]) -> dict[str, Any]:
+    """Open Claude's browser login and wait for the pasted code. Adds a pool row, does not replace one."""
+    from agent.anthropic_credentials import begin_hermes_oauth_login
+
+    started = await asyncio.to_thread(begin_hermes_oauth_login)
+    sid, sess = _new_oauth_session("anthropic", "pkce", profile=profile)
+    sess["add_another"] = True
+    sess["_anthropic_verifier"] = started["verifier"]
+    sess["_anthropic_state"] = started["state"]
+    return {"session_id": sid, "flow": "pkce", "auth_url": started["auth_url"], "poll_interval": 0, "expires_in": 900}
+
+
+async def _finish_anthropic_add(sess: dict[str, Any], code: str) -> dict[str, Any]:
+    from agent.anthropic_credentials import finish_hermes_oauth_login
+    from hermes_cli.auth_commands import append_oauth_account
+
+    state = await asyncio.to_thread(
+        finish_hermes_oauth_login, code, verifier=sess["_anthropic_verifier"], expected_state=sess["_anthropic_state"])
+    if not state:
+        sess["status"] = "error"
+        sess["error_message"] = "Authorization code was rejected"
+        return {"ok": False, "status": "error", "session_id": sess["session_id"], "error_message": sess["error_message"]}
+    with _profile_scope(sess.get("profile")):
+        saved = append_oauth_account("anthropic", state)
+    if not saved:
+        sess["status"] = "error"
+        sess["error_message"] = "Authorization code was rejected"
+        return {"ok": False, "status": "error", "session_id": sess["session_id"], "error_message": sess["error_message"]}
+    sess["status"] = "approved"
+    return {"ok": True, "status": "approved", "session_id": sess["session_id"]}
+
+
 def _validate_oauth_profile(profile: Optional[str]) -> Optional[str]:
     """Validate the requested profile (404 via ``_resolve_profile_dir``) and return its name."""
     profile_name = _oauth_profile_name(profile)
@@ -846,6 +898,10 @@ async def start_oauth_login(
     if catalog_entry is None:
         raise HTTPException(status_code=400, detail=f"Unknown provider {provider_id}")
     if catalog_entry["flow"] == "external":
+        if provider_id == "anthropic" and body and body.account == "new":
+            return await _start_anthropic_add(profile)
+        if provider_id == "qwen-oauth" and body and body.account == "new":
+            raise HTTPException(400, "Qwen closed this browser login. A second Qwen account cannot be added here.")
         if not await scoped_to_thread(profile, lambda: oauth_cli_login.cli_login_profile(provider_id)):
             raise HTTPException(400, f"{provider_id} uses an external CLI; run `{catalog_entry['cli_command']}` manually")
         return await oauth_cli_login.start(provider_id, profile, body.account if body else None)
@@ -865,6 +921,11 @@ async def start_oauth_login(
         raise HTTPException(status_code=500, detail=str(e))
     if flow is not None:
         await asyncio.to_thread(_track_oauth_setup, flow, started["session_id"])
+    if body and body.account == "new":
+        with _oauth_sessions_lock:
+            marked = _oauth_sessions.get(started.get("session_id"))
+            if marked is not None:
+                marked["add_another"] = True
     return started
 
 
@@ -908,6 +969,10 @@ async def submit_oauth_code(
         if sess["provider"] != provider_id or sess.get("profile") != requested_profile:
             raise HTTPException(status_code=400, detail="OAuth session mismatch")
         return oauth_cli_login.submit(sess, body.code)
+    if sess is not None and sess.get("_anthropic_verifier"):
+        if sess["provider"] != provider_id or sess.get("profile") != requested_profile:
+            raise HTTPException(status_code=400, detail="OAuth session mismatch")
+        return await _finish_anthropic_add(sess, body.code)
     if await config_scoped_to_thread(requested_profile, lambda: oauth_pkce.pkce_login_profile(provider_id)) is None:
         raise HTTPException(status_code=400, detail=f"submit not supported for {provider_id}")
     with _oauth_sessions_lock:
@@ -1034,12 +1099,11 @@ async def cancel_oauth_session(session_id: str, request: Request, profile: Optio
 
 @router.get("/api/providers/oauth/{provider_id}/accounts")
 async def list_cli_login_accounts(provider_id: str, profile: Optional[str] = None):
-    """The profile's pooled accounts of an external CLI provider and their state. Read-only, no secrets."""
+    """The profile's pooled accounts for a provider and their state. Read-only, no secrets. Browser-OAuth
+    (device_code/pkce) providers pool accounts too, not just external CLIs, so there is no cli_login gate."""
     _validate_oauth_profile(profile)
 
     def _run():
-        if oauth_cli_login.cli_login_profile(provider_id) is None:
-            raise HTTPException(400, f"{provider_id} has no sign-in Hermes can run")
         return {"provider": provider_id, "accounts": oauth_cli_login.account_rows(provider_id)}
 
     return await scoped_to_thread(profile, _run)
@@ -1053,8 +1117,7 @@ async def remove_cli_login_account(provider_id: str, entry_id: str, request: Req
     _validate_oauth_profile(profile)
 
     def _run():
-        if oauth_cli_login.cli_login_profile(provider_id) is None:
-            raise HTTPException(400, f"{provider_id} has no sign-in Hermes can run")
+        # No cli_login gate: browser-OAuth providers pool accounts too; remove_account drops the pool entry.
         if not oauth_cli_login.remove_account(provider_id, entry_id):
             raise HTTPException(404, "No such account")
         return {"ok": True, "provider": provider_id}

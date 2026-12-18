@@ -76,6 +76,7 @@ import { $openSheet } from '../../shell/shell-sheet'
 import type { SidebarNavItem } from '../../types'
 
 import { INBOX_NAV_ITEM, inboxNavShown } from './inbox-nav-badge'
+import { TeamPulse } from './team-pulse'
 import { useIaNavigationMetrics } from './use-ia-navigation-metrics'
 import { useSimplifiedPluginPages } from './use-simplified-plugin-pages'
 
@@ -1023,6 +1024,7 @@ export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavP
           </div>
         </>
       )}
+      {!collapsed && <TeamPulse />}
       <div className="portal-rail-group portal-rail-foot">
         {footer}
         <PortalUpdateRow />

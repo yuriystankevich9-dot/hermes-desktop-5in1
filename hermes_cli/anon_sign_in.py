@@ -284,6 +284,7 @@ def run_sign_in(
     persist_guard: Optional[Callable[[], ContextManager[bool]]] = None,
     scope: Optional[Callable[[], ContextManager[Any]]] = None,
     client_factory: Optional[Callable[[float, Any], ContextManager[httpx.Client]]] = None,
+    on_account: Optional[Callable[[dict], None]] = None,
 ) -> Iterator[SignInState]:
     """Sign in with a Nous account: the plain device-code login. Yields :class:`SignInState`s.
 
@@ -374,7 +375,10 @@ def run_sign_in(
         with open_scope():
             with guard() as may_persist:
                 if may_persist:
-                    _core.persist_nous_credentials(account_state)
+                    if on_account is not None:
+                        on_account(account_state)
+                    else:
+                        _core.persist_nous_credentials(account_state)
             if may_persist:
                 # The handoff runs once the surface's lock is released, never inside it.
                 handoff = drain()

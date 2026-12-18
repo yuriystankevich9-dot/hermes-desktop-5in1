@@ -162,6 +162,13 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
     )
     from hermes_cli.runtime_provider_custom import _resolve_named_custom_runtime
     provider = (frozen.get('model') or {}).get('provider')
+    pin = str((frozen.get('model') or {}).get('pinned_account') or '').strip()
+    if pin:
+        from hermes_cli.inventory import pool_key_for_identity
+        # shortcut: explicit key does not rotate the pool, upgrade when a pinned login must fail over
+        pinned_key = pool_key_for_identity(str(provider or ''), pin)
+        if pinned_key:
+            key = pinned_key
     launch_url = json.loads(policy.request_json).get('base_url')
     if launch_url:
         # The creation request is immutable identity, not the current selection: once a canonical

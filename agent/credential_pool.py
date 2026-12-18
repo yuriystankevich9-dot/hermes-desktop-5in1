@@ -2019,6 +2019,10 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         if cleared_any:
             self._persist(removed_ids=entries_to_prune)
             available = self._still_available({e.id for e in available}, model)  # the write may adopt newer rows
+        selected_id = auth_mod.oauth_selected(self.provider)
+        if selected_id:
+            # Desktop account rail: the chosen account leads the pool while available.
+            available.sort(key=lambda entry: entry.id != selected_id)
         return available, pending_refresh
 
     def _log_no_available_entries(self) -> None:

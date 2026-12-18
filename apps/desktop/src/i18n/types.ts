@@ -1781,6 +1781,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       connected: string
       collapse: string
       connectAnother: string
+      connectOneMore: string
       otherProviders: string
       disconnect: string
       disconnectInTerminal: string

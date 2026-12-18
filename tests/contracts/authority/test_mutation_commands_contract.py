@@ -12,6 +12,7 @@ from persistence.conversation.sessions import NewSession
 
 VALID = [
     ("model", {"model": "gpt", "provider": "openai", "reasoning": "high"}, rt.ModelPick("gpt", provider="openai", reasoning="high")),
+    ("model", {"model": "gpt", "provider": "openai-codex", "account": "codex:a:b"}, rt.ModelPick("gpt", provider="openai-codex", account="codex:a:b")),
     ("branch", {"title": "b", "through_message_id": 3, "mcp_servers": {"fingerprint": "f"}}, rt.Branch(title="b", through_message_id=3, mcp_servers_fingerprint="f")),
     ("reasoning", {"effort": None}, rt.ReasoningPick(None)),
     ("reasoning", {"effort": "XHigh"}, rt.ReasoningPick("XHigh")),
